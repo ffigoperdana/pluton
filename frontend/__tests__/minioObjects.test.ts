@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import {
    MinioObjectError,
+   cancelMinioObjects,
    downloadMinioObject,
    fetchMinioObjects,
    minioDataDirectoriesUrl,
    minioObjectDownloadUrl,
+   minioObjectsCancelUrl,
    minioObjectsUrl,
    nameBelow,
    parseMinioDataDirectories,
@@ -45,7 +47,7 @@ const ready = {
    prefix: 'dokumen/',
    counts: { objects: 11, deleted: 0, unsupported: 1, versions: 11, bytes: 26_000_000 },
    folders: [{ prefix: 'dokumen/arsip/', objects: 2 }],
-   foldersTruncated: false,
+   folderTotal: 1,
    total: 1,
    offset: 0,
    limit: 100,
@@ -101,9 +103,39 @@ test('accepts a verified object page only for the request it answers', () => {
       { ...ready, items: [{ ...item, status: 'gateway' }] },
       { ...ready, items: [{ ...item, size: -1 }] },
       { ...ready, folders: [{ prefix: 'dokumen/arsip', objects: 2 }] },
+      { ...ready, folderTotal: -1 },
+      { ...ready, folderTotal: undefined },
       { ...indexing, progress: { ...indexing.progress, phase: 'mounting' } },
    ])
       assert.throws(() => parseMinioObjectPage({ result: broken }, request), MinioObjectError);
+   // Folders and objects share one page; a search lists objects only.
+   const small = { ...request, limit: 1 };
+   assert.throws(() => parseMinioObjectPage({ result: { ...ready, limit: 1 } }, small), MinioObjectError);
+   assert.deepEqual(parseMinioObjectPage({ result: { ...ready, limit: 1, items: [] } }, small), { ...ready, limit: 1, items: [] });
+   const search = { ...request, search: 'laporan' };
+   assert.throws(() => parseMinioObjectPage({ result: ready }, search), MinioObjectError);
+   assert.throws(() => parseMinioObjectPage({ result: { ...ready, folders: [] } }, search), MinioObjectError);
+   const found = { ...ready, folders: [], folderTotal: 0 };
+   assert.deepEqual(parseMinioObjectPage({ result: found }, search), found);
+});
+
+test('cancels the list of one bucket and verifies the answer', async () => {
+   const old = globalThis.fetch;
+   const calls: [string, string | undefined][] = [];
+   let answer: unknown = { success: true, result: { cancelled: true } };
+   globalThis.fetch = async (input, options) => {
+      calls.push([String(input), options?.method]);
+      return new Response(JSON.stringify(answer), { status: 200 });
+   };
+   try {
+      assert.deepEqual(await cancelMinioObjects(api, 'backup-01', query), { cancelled: true });
+      assert.deepEqual(calls, [[`${api}/backups/backup-01/minio/objects/cancel?dataDir=%2Fsrv%2Fexample-app%2Fminio&bucket=example-bucket`, 'POST']]);
+      assert.equal(minioObjectsCancelUrl(api, 'backup 01', query), calls[0][0].replace('backup-01', 'backup%2001'));
+      answer = { success: true, result: { cancelled: 'yes' } };
+      await assert.rejects(cancelMinioObjects(api, 'backup-01', query), MinioObjectError);
+   } finally {
+      globalThis.fetch = old;
+   }
 });
 
 test('builds request URLs with only the options that are set', () => {

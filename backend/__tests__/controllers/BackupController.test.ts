@@ -127,6 +127,43 @@ describe('BackupController', () => {
 			if (status === 429) expect(mockSetHeader).toHaveBeenCalledWith('Retry-After', '2');
 		});
 	});
+	describe('MinIO object list', () => {
+		const source = { dataDir: '/srv/example-app/minio', bucket: 'example-bucket' };
+		it('cancels the list of one bucket source', async () => {
+			mockRequest.params = { id: 'backup-01' };
+			mockRequest.query = { ...source };
+			mockBackupService.cancelMinioObjects.mockResolvedValue({ cancelled: true });
+			await backupController.cancelMinioObjects(mockRequest as Request, mockResponse as Response);
+			expect(mockBackupService.cancelMinioObjects).toHaveBeenCalledWith('backup-01', source);
+			expect(mockStatus).toHaveBeenCalledWith(200);
+			expect(mockJson).toHaveBeenCalledWith({ success: true, result: { cancelled: true } });
+		});
+		it.each([
+			{ ...source, bucket: '../etc' },
+			{ ...source, dataDir: 'relative' },
+			{ ...source, retry: 'true' },
+			{ bucket: 'example-bucket' },
+		])('refuses a cancellation for %j', async query => {
+			mockRequest.params = { id: 'backup-01' };
+			mockRequest.query = query;
+			await backupController.cancelMinioObjects(mockRequest as Request, mockResponse as Response);
+			expect(mockStatus).toHaveBeenCalledWith(400);
+			expect(mockBackupService.cancelMinioObjects).not.toHaveBeenCalled();
+		});
+		it('accepts offsets past the folders of a level, up to twice the version bound', async () => {
+			mockRequest.params = { id: 'backup-01' };
+			mockBackupService.minioObjectPage.mockResolvedValue({ status: 'indexing' } as any);
+			mockRequest.query = { ...source, offset: '4000000' };
+			await backupController.getMinioObjects(mockRequest as Request, mockResponse as Response);
+			expect(mockBackupService.minioObjectPage).toHaveBeenCalledWith(
+				'backup-01',
+				expect.objectContaining({ offset: 4_000_000 })
+			);
+			mockRequest.query = { ...source, offset: '4000001' };
+			await backupController.getMinioObjects(mockRequest as Request, mockResponse as Response);
+			expect(mockStatus).toHaveBeenLastCalledWith(400);
+		});
+	});
 	describe('getBackupDownload', () => {
 		it('should return 400 if backup ID is missing', async () => {
 			mockRequest.params = {};

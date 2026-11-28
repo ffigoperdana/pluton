@@ -15,11 +15,17 @@ Tidak ada pengaturan tambahan. Folder data MinIO dikenali otomatis dari isi snap
 1. Buka plan → tab **Backups**, lalu klik **Browse** pada backup **Complete** yang dipilih.
 2. Tunggu indeks snapshot selesai disiapkan. Jika snapshot memuat folder data MinIO, tab **MinIO objects** muncul di samping **Files**.
 3. Buka tab **MinIO objects**. Bila snapshot memuat lebih dari satu folder data, pilih foldernya terlebih dahulu.
-4. Pilih bucket. Saat bucket pertama kali dibuka, GoRecover memulihkan berkas `xl.meta` bucket itu ke workspace privat di server, membaca metadatanya, lalu langsung menghapus berkas tersebut. Bucket besar dikerjakan per batch (paling besar 512 MiB metadata): satu batch dipulihkan, dibaca, dan dihapus, baru batch berikutnya dimulai. Progresnya tampil di layar, termasuk batch yang sedang dipulihkan. Daftar yang sudah siap disimpan sementara di server sehingga pembukaan berikutnya langsung tampil.
-5. Telusuri folder seperti di S3: klik nama folder, atau gunakan breadcrumb di atas tabel untuk naik kembali. Kolom pencarian mencari bagian key di dalam folder yang sedang dibuka.
+4. Pilih bucket. Saat bucket pertama kali dibuka, GoRecover memulihkan berkas `xl.meta` bucket itu ke workspace privat di server, membaca metadatanya, lalu langsung menghapus berkas tersebut. Bucket besar dikerjakan per batch (paling besar 512 MiB metadata): satu batch dipulihkan, dibaca, dan dihapus, baru batch berikutnya dimulai. Progresnya tampil di layar, termasuk batch yang sedang dipulihkan. Daftar yang sudah siap disimpan sementara di server sehingga pembukaan berikutnya langsung tampil. Proses ini tetap berjalan di server walaupun jendela Browse ditutup.
+5. Telusuri folder seperti di S3: klik nama folder, atau gunakan breadcrumb di atas tabel untuk naik kembali. Semua folder pada level yang dibuka ditampilkan lebih dulu, lalu objeknya, 100 baris per halaman. Gunakan **Next** dan **Previous** untuk berpindah halaman. Keterangan di bawah tabel menyebut jumlah folder dan objek pada level tersebut. Kolom pencarian mencari bagian key di semua folder di bawah folder yang sedang dibuka dan hanya menampilkan objek.
 6. Urutkan berdasarkan **Key**, **Size**, atau **Last modified (UTC)** dengan mengklik judul kolom.
 
 Kolom **Size** adalah ukuran asli objek. Untuk objek yang dikompresi MinIO, angka ini adalah ukuran setelah dekompresi, bukan ukuran di disk.
+
+## Membatalkan daftar yang sedang disiapkan
+
+Menyiapkan daftar bucket besar memakan waktu dan membebani server repository (misalnya server SFTP), sehingga backup lain ke server yang sama bisa melambat. Selama progres tampil, klik **Cancel**, lalu **Stop listing** untuk menghentikannya. Restore Restic yang sedang berjalan langsung dihentikan, dan metadata yang sudah dipulihkan dihapus dari server.
+
+Daftar yang dibatalkan tidak dilanjutkan otomatis, juga setelah Browse dibuka lagi: tab menampilkan pesan pembatalan. Klik **List again** atau **Retry** untuk memulainya lagi dari awal. Daftar yang masih menunggu daftar lain selesai (_Waiting for another bucket list to finish_) juga dapat dibatalkan. Daftar itu tidak akan dimulai.
 
 ## Mengunduh objek
 
@@ -76,5 +82,6 @@ Bila seluruh folder data berasal dari deployment multi-drive (`format.json` bert
 | The object metadata differs from the catalog | Daftar sudah tidak sesuai dengan snapshot. Buka bucket lagi lalu ulangi unduhan. |
 | The restored content does not match the object ETag | Isi hasil pembacaan tidak cocok dengan ETag. Unduhan dihentikan. Coba snapshot lain dan laporkan ke administrator. |
 | MinIO object downloads are busy | Sudah ada dua unduhan objek yang berjalan. Tunggu sebentar lalu ulangi. |
+| The MinIO object list was cancelled | Daftar bucket ini dibatalkan dengan **Cancel**. Klik **Retry** untuk memulainya lagi dari awal. |
 
 Desain teknis dan pilihan pendekatannya ada di `docs/MINIO_OBJECT_BROWSE.md` pada source GoRecover.

@@ -23,6 +23,7 @@ export function createBackupRouter(
 	);
 	router.get('/:id/minio', authM, controller.getMinioDataDirectories.bind(controller));
 	router.get('/:id/minio/objects', authM, controller.getMinioObjects.bind(controller));
+	router.post('/:id/minio/objects/cancel', authM, controller.cancelMinioObjects.bind(controller));
 	router.get(
 		'/:id/minio/objects/:objectId/download',
 		authM,

@@ -83,8 +83,11 @@ export type MinioObjectPage =
         bucket: string;
         prefix: string;
         counts: { objects: number; deleted: number; unsupported: number; versions: number; bytes: number };
+        /** Folders of this page. Without a search, a level lists its folders first, then its objects. */
         folders: { prefix: string; objects: number }[];
-        foldersTruncated: boolean;
+        /** Folders at this level; 0 for a search. `offset` runs over folders, then objects. */
+        folderTotal: number;
+        /** Objects (or versions) matching, without the folders. */
         total: number;
         offset: number;
         limit: number;
@@ -200,13 +203,15 @@ export function parseMinioObjectPage(data: unknown, query: MinioObjectQuery): Mi
       page.bucket === query.bucket &&
       page.prefix === prefix &&
       ['objects', 'deleted', 'unsupported', 'versions', 'bytes'].every((key) => count(counts?.[key])) &&
-      list(page.folders, 1000, folder) &&
-      typeof page.foldersTruncated === 'boolean' &&
+      list(page.folders, query.limit, folder) &&
+      count(page.folderTotal) &&
+      (!query.search || (page.folderTotal === 0 && (page.folders as unknown[]).length === 0)) &&
       count(page.total) &&
       page.offset === query.offset &&
       page.limit === query.limit &&
       (page.nextOffset === null || (count(page.nextOffset) && (page.nextOffset as number) > query.offset)) &&
-      list(page.items, query.limit, (item) => validItem(item) && item.key.startsWith(prefix))
+      list(page.items, query.limit, (item) => validItem(item) && item.key.startsWith(prefix)) &&
+      (page.folders as unknown[]).length + (page.items as unknown[]).length <= query.limit
    )
       return page as MinioObjectPage;
    throw new MinioObjectError('The MinIO object list could not be verified. Retry shortly.', 0);
@@ -240,8 +245,12 @@ export function minioObjectDownloadUrl(
    return `${api}/backups/${encodeURIComponent(backupId)}/minio/objects/${item.id}/download?${sourceParams(query)}`;
 }
 
-async function request<T>(url: string, parse: (data: unknown) => T, fallback: string, signal?: AbortSignal): Promise<T> {
-   const response = await fetch(url, { credentials: 'include', cache: 'no-store', signal });
+export function minioObjectsCancelUrl(api: string, backupId: string, query: Pick<MinioObjectQuery, 'dataDir' | 'bucket'>) {
+   return `${api}/backups/${encodeURIComponent(backupId)}/minio/objects/cancel?${sourceParams(query)}`;
+}
+
+async function request<T>(url: string, parse: (data: unknown) => T, fallback: string, signal?: AbortSignal, method = 'GET'): Promise<T> {
+   const response = await fetch(url, { method, credentials: 'include', cache: 'no-store', signal });
    const data: unknown = await response.json().catch(() => undefined);
    if (!response.ok) {
       const error = record(data)?.error;
@@ -261,6 +270,21 @@ export function fetchMinioObjects(api: string, backupId: string, query: MinioObj
       (data) => parseMinioObjectPage(data, query),
       'The MinIO object list is unavailable.',
       signal,
+   );
+}
+
+/** Stops the bucket list being built; `cancelled` is false when nothing was running. */
+export function cancelMinioObjects(api: string, backupId: string, query: Pick<MinioObjectQuery, 'dataDir' | 'bucket'>) {
+   return request(
+      minioObjectsCancelUrl(api, backupId, query),
+      (data) => {
+         const result = record(record(data)?.result);
+         if (typeof result?.cancelled !== 'boolean') throw new MinioObjectError('The cancellation could not be verified.', 0);
+         return { cancelled: result.cancelled };
+      },
+      'The MinIO object list could not be cancelled.',
+      undefined,
+      'POST',
    );
 }
 

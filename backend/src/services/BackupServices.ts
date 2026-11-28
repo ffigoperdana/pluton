@@ -104,6 +104,11 @@ export class BackupService {
 		if (!this.minioObjects) throw new AppError(501, 'MinIO object browsing is unavailable.');
 		return this.minioObjects.page(backupId, query);
 	}
+	/** Stops the bucket list being built for this source (docs/MINIO_OBJECT_BROWSE.md). */
+	async cancelMinioObjects(backupId: string, query: Pick<MinioObjectQuery, 'dataDir' | 'bucket'>) {
+		if (!this.minioObjects) throw new AppError(501, 'MinIO object browsing is unavailable.');
+		return this.minioObjects.cancel(backupId, query);
+	}
 	/** Streams one verified MinIO object version as its original file. */
 	async downloadMinioObject(...args: Parameters<MinioObjectService['download']>) {
 		if (!this.minioObjects) throw new AppError(501, 'MinIO object browsing is unavailable.');

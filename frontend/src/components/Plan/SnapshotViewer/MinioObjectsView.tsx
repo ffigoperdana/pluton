@@ -5,6 +5,7 @@ import { API_URL } from '../../../utils/constants';
 import { formatBytes } from '../../../utils/helpers';
 import {
    MinioObjectError,
+   cancelMinioObjects,
    downloadMinioObject,
    fetchMinioObjects,
    nameBelow,
@@ -36,12 +37,23 @@ export default function MinioObjectsView({ backupId, dataDirs }: { backupId: str
    const retryNext = useRef(false);
    const [downloading, setDownloading] = useState<number | null>(null);
    const [downloadError, setDownloadError] = useState('');
+   // The bucket whose list was cancelled here: polls stop, so a waiting list never starts.
+   const [cancelled, setCancelled] = useState<string | null>(null);
+   const [confirmCancel, setConfirmCancel] = useState(false);
+   const [cancelling, setCancelling] = useState(false);
+   const [cancelError, setCancelError] = useState('');
+   const source = `${dataDir?.path || ''}\0${bucket}`;
+   const stopped = cancelled === source;
 
    useEffect(() => {
       const timer = setTimeout(() => setDebounced(search.trim()), 300);
       return () => clearTimeout(timer);
    }, [search]);
    useEffect(() => setOffset(0), [debounced, versions, sort, order, prefix, bucket, dataDirPath]);
+   useEffect(() => {
+      setConfirmCancel(false);
+      setCancelError('');
+   }, [source]);
 
    const problem = dataDir ? minioDataDirectoryProblem(dataDir) : 'No MinIO data folder.';
    const query: MinioObjectQuery = {
@@ -64,7 +76,7 @@ export default function MinioObjectsView({ backupId, dataDirs }: { backupId: str
          retryNext.current = false;
          return fetchMinioObjects(API_URL, backupId, { ...query, retry }, signal);
       },
-      enabled: !problem && !!bucket,
+      enabled: !problem && !!bucket && !stopped,
       retry: false,
       gcTime: 0,
       refetchOnWindowFocus: false,
@@ -77,6 +89,19 @@ export default function MinioObjectsView({ backupId, dataDirs }: { backupId: str
       else {
          setSort(column);
          setOrder(column === 'key' ? 'asc' : 'desc');
+      }
+   };
+   const cancel = async () => {
+      setCancelling(true);
+      setCancelError('');
+      try {
+         await cancelMinioObjects(API_URL, backupId, { dataDir: query.dataDir, bucket });
+         setCancelled(source);
+         setConfirmCancel(false);
+      } catch (error) {
+         setCancelError(error instanceof Error && error.message ? error.message : 'The MinIO object list could not be cancelled.');
+      } finally {
+         setCancelling(false);
       }
    };
    const download = async (item: MinioObjectItem) => {
@@ -156,6 +181,23 @@ export default function MinioObjectsView({ backupId, dataDirs }: { backupId: str
 
    if (problem) return state(<span>{problem}</span>, true);
    if (!dataDir!.buckets.length) return state(<span>This MinIO data folder has no buckets.</span>);
+   if (stopped)
+      return state(
+         <>
+            <span>Listing this bucket was cancelled. Listing it again starts from the beginning.</span>
+            <button
+               type="button"
+               className={review.secondaryButton}
+               onClick={() => {
+                  // Retry discards the cancelled list on the server and starts a new one.
+                  retryNext.current = true;
+                  setCancelled(null);
+               }}
+            >
+               List again
+            </button>
+         </>,
+      );
    if (objects.error) {
       const failure = objects.error instanceof MinioObjectError ? objects.error : undefined;
       return state(
@@ -183,11 +225,33 @@ export default function MinioObjectsView({ backupId, dataDirs }: { backupId: str
             <Icon type="loading" size={20} />
             <span>{page ? minioProgressText(page.progress, formatBytes) : 'Preparing the object list…'}</span>
             <span>The first list of a bucket restores its xl.meta files to the server; later views open at once.</span>
+            {page && page.progress.phase !== 'snapshot-index' && (
+               <div className={classes.actions}>
+                  {confirmCancel ? (
+                     <>
+                        <span>Stop listing this bucket? The metadata restored so far is discarded.</span>
+                        <button type="button" className={review.secondaryButton} disabled={cancelling} onClick={() => void cancel()}>
+                           {cancelling ? 'Stopping…' : 'Stop listing'}
+                        </button>
+                        <button type="button" className={review.secondaryButton} disabled={cancelling} onClick={() => setConfirmCancel(false)}>
+                           Keep listing
+                        </button>
+                     </>
+                  ) : (
+                     <button type="button" className={review.secondaryButton} onClick={() => setConfirmCancel(true)}>
+                        Cancel
+                     </button>
+                  )}
+               </div>
+            )}
+            {cancelError && <span role="alert">{cancelError}</span>}
          </>,
       );
 
    const arrow = (column: string) => (sort === column ? (order === 'asc' ? ' ↑' : ' ↓') : '');
-   const folders = !debounced && page.offset === 0 ? page.folders : [];
+   const folders = page.folders;
+   const listed = page.folderTotal + page.total;
+   const shown = folders.length + page.items.length;
    return (
       <div className={catalog.view}>
          {toolbar}
@@ -307,13 +371,10 @@ export default function MinioObjectsView({ backupId, dataDirs }: { backupId: str
                </table>
             )}
          </div>
-         {page.foldersTruncated && folders.length > 0 && (
-            <div className={classes.notice}>Only the first 1,000 folders are shown. Search to narrow the list.</div>
-         )}
          <div className={catalog.pager}>
             <span>
-               {page.total === 0 ? '0' : `${(page.offset + 1).toLocaleString()}–${(page.offset + page.items.length).toLocaleString()}`} of{' '}
-               {page.total.toLocaleString()}
+               {shown === 0 ? '0' : `${(page.offset + 1).toLocaleString()}–${(page.offset + shown).toLocaleString()}`} of {listed.toLocaleString()}
+               {page.folderTotal > 0 && ` (${page.folderTotal.toLocaleString()} folders, ${page.total.toLocaleString()} objects)`}
             </span>
             <button
                type="button"

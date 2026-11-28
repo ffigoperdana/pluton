@@ -62,6 +62,7 @@ describe('Backup Routes', () => {
 			downloadAttachment: jest.fn(),
 			minioDataDirectories: jest.fn(),
 			minioObjectPage: jest.fn(),
+			cancelMinioObjects: jest.fn(),
 			downloadMinioObject: jest.fn(),
 			getBackupProgress: jest.fn(),
 			cancelBackup: jest.fn(),
@@ -277,6 +278,20 @@ describe('Backup Routes', () => {
 				offset: 100,
 				limit: 50,
 			});
+		});
+		it('cancels a bucket list only by POST, for an authenticated user', async () => {
+			mockBackupService.cancelMinioObjects.mockResolvedValue({ cancelled: true });
+			const cancelled = await request(app).post(`/api/backups/backup-01/minio/objects/cancel?${source}`);
+			expect(cancelled.status).toBe(200);
+			expect(cancelled.body).toEqual({ success: true, result: { cancelled: true } });
+			expect(mockBackupService.cancelMinioObjects).toHaveBeenCalledWith('backup-01', {
+				dataDir: '/srv/example-app/minio',
+				bucket: 'example-bucket',
+			});
+			expect((await request(app).get(`/api/backups/backup-01/minio/objects/cancel?${source}`)).status).not.toBe(200);
+			setupAuthMock(false);
+			expect((await request(app).post(`/api/backups/backup-01/minio/objects/cancel?${source}`)).status).toBe(401);
+			expect(mockBackupService.cancelMinioObjects).toHaveBeenCalledTimes(1);
 		});
 		it.each([
 			'bucket=example-bucket',

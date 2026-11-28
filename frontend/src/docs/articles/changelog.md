@@ -2,6 +2,12 @@
 
 Halaman ini merangkum fitur yang ada pada source saat panduan ditulis. Halaman ini bukan feed rilis live atau bukti bahwa source tersebut sudah terpasang di suatu server.
 
+## Semua folder MinIO dan pembatalan daftar
+
+Tab **MinIO objects** kini menampilkan semua folder pada level yang dibuka. Sebelumnya hanya 1.000 folder pertama yang tampil, sehingga pada bucket berisi ribuan folder, folder lainnya hanya bisa ditemukan lewat pencarian. Folder dan objek kini berada dalam satu daftar berhalaman (folder lebih dulu), dan keterangan di bawah tabel menyebut jumlah folder dan objeknya.
+
+Daftar bucket yang sedang disiapkan juga dapat dibatalkan dengan **Cancel**, lalu **Stop listing**. Restore Restic yang sedang berjalan langsung dihentikan dan metadata yang sudah dipulihkan dihapus. Daftar yang dibatalkan tidak dimulai lagi sampai **List again** atau **Retry** diklik. Ini berguna bila bucket besar terbuka tanpa sengaja, karena restore metadata membebani server repository dan dapat memperlambat backup lain ke server yang sama.
+
 ## Daftar objek MinIO untuk bucket besar
 
 Tab **MinIO objects** kini dapat menampilkan bucket yang metadatanya lebih dari 2 GiB. Sebelumnya bucket seperti ini ditolak dengan pesan _The metadata of this bucket is too large to list here_. MinIO menyimpan isi objek kecil di dalam `xl.meta`, sehingga bucket berisi ratusan ribu objek mudah melewati 2 GiB. Selama ini semua `xl.meta` dipulihkan sekaligus ke server sebelum dibaca.

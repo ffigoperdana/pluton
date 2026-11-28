@@ -89,11 +89,18 @@ const minioObjectQuery = z.strictObject({
 	versions: z.enum(['latest', 'all']).optional(),
 	sort: z.enum(['key', 'size', 'modified']).optional(),
 	order: z.enum(['asc', 'desc']).optional(),
+	// Folders come before objects in one list: each object needs at most one folder.
 	offset: z
 		.string()
 		.regex(/^\d{1,7}$/)
 		.transform(Number)
-		.pipe(z.number().int().min(0).max(MINIO_OBJECT_LIMITS.maxVersions))
+		.pipe(
+			z
+				.number()
+				.int()
+				.min(0)
+				.max(2 * MINIO_OBJECT_LIMITS.maxVersions)
+		)
 		.optional(),
 	limit: z
 		.string()
@@ -289,6 +296,25 @@ export class BackupController {
 			res.status(error instanceof AppError ? error.statusCode : 500).json({
 				success: false,
 				error: error instanceof AppError ? error.message : 'MinIO object list is unavailable.',
+				...failureCode(error),
+			});
+		}
+	}
+
+	async cancelMinioObjects(req: Request, res: Response): Promise<void> {
+		try {
+			const query = z.strictObject(minioSource).safeParse(req.query);
+			if (!query.success) throw new AppError(400, 'MinIO object list request is invalid.');
+			res.setHeader('Cache-Control', 'private, no-store');
+			const result = await this.backupService.cancelMinioObjects(req.params.id, query.data);
+			res.status(200).json({ success: true, result });
+		} catch (error) {
+			res.status(error instanceof AppError ? error.statusCode : 500).json({
+				success: false,
+				error:
+					error instanceof AppError
+						? error.message
+						: 'The MinIO object list could not be cancelled.',
 				...failureCode(error),
 			});
 		}

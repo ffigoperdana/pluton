@@ -48,7 +48,8 @@ export const MINIO_OBJECT_LIMITS = Object.freeze({
 	idleMs: 12 * 3_600_000,
 	pageSize: 100,
 	maxPageSize: 500,
-	maxFolders: 1000,
+	/** Folder counts remembered per catalog (one per folder level and version filter). */
+	folderCounts: 256,
 	downloads: 2,
 	sourceCache: 32,
 	restoreTimeoutMs: 6 * 3_600_000,
@@ -123,6 +124,9 @@ type Counts = {
 
 type Entry = {
 	key: string;
+	backupId: string;
+	dataDir: string;
+	bucket: string;
 	status: 'building' | 'ready' | 'failed';
 	phase: Phase;
 	metadataFiles: number;
@@ -136,9 +140,13 @@ type Entry = {
 	directory?: string;
 	db?: Database.Database;
 	counts?: Counts;
+	/** Folders per level of a ready catalog, which never changes. */
+	folderCounts?: Map<string, number>;
 	error?: AppError;
 	controller: AbortController;
 };
+
+const CANCELLED = 'The MinIO object list was cancelled.';
 
 type Row = {
 	id: number;
@@ -374,6 +382,24 @@ export class MinioObjectService {
 		}
 	}
 
+	/**
+	 * Stops the bucket list being built, and the Restic restore it runs. The
+	 * cancelled list stays failed until it is retried, so a later poll never
+	 * restarts it. A list still waiting for another one holds nothing to stop.
+	 */
+	cancel(backupId: string, query: Pick<MinioObjectQuery, 'dataDir' | 'bucket'>) {
+		const entry = this.building ? this.entries.get(this.building) : undefined;
+		if (
+			entry?.status !== 'building' ||
+			entry.backupId !== backupId ||
+			entry.dataDir !== query.dataDir ||
+			entry.bucket !== query.bucket
+		)
+			return { cancelled: false };
+		entry.controller.abort();
+		return { cancelled: true };
+	}
+
 	async close() {
 		for (const entry of [...this.entries.values()]) {
 			entry.controller.abort();
@@ -504,6 +530,9 @@ export class MinioObjectService {
 	private start(key: string, backupId: string, dataDir: string, bucket: MinioBucket): Entry {
 		const entry: Entry = {
 			key,
+			backupId,
+			dataDir,
+			bucket: bucket.name,
 			status: 'building',
 			phase: 'waiting',
 			metadataFiles: bucket.objects,
@@ -520,16 +549,26 @@ export class MinioObjectService {
 		this.building = key;
 		void this.build(entry, backupId, `${dataDir}/${bucket.name}`)
 			.catch(async error => {
-				entry.status = 'failed';
-				entry.error = this.safeError(error);
+				// A stopped Restic restore reports a session error, not the cancellation.
+				const cancelled = entry.controller.signal.aborted;
+				const failure = cancelled ? new AppError(409, CANCELLED) : this.safeError(error);
 				entry.db?.close();
 				entry.db = undefined;
 				if (entry.directory)
 					await fs.rm(entry.directory, { recursive: true, force: true }).catch(() => undefined);
-				planLogger('minio-objects').warn(
-					{ reason: entry.error.message, status: entry.error.statusCode },
-					'MinIO object catalog build failed.'
-				);
+				// Reported failed only once nothing of it remains on disk.
+				entry.error = failure;
+				entry.status = 'failed';
+				if (cancelled)
+					planLogger('minio-objects').info(
+						{ batch: entry.batch, batches: entry.batches, parsed: entry.parsed },
+						'MinIO object catalog build cancelled.'
+					);
+				else
+					planLogger('minio-objects').warn(
+						{ reason: entry.error.message, status: entry.error.statusCode },
+						'MinIO object catalog build failed.'
+					);
 			})
 			.finally(() => {
 				if (this.building === key) this.building = undefined;
@@ -648,8 +687,7 @@ export class MinioObjectService {
 					}
 
 				const cancelled = () => {
-					if (entry.controller.signal.aborted)
-						throw new AppError(409, 'The MinIO object list was cancelled.');
+					if (entry.controller.signal.aborted) throw new AppError(409, CANCELLED);
 				};
 				entry.phase = 'metadata-restore';
 				const batches = await planMetadataBatches(
@@ -786,8 +824,11 @@ export class MinioObjectService {
 		}
 		const scope = [...where];
 		const scopeParams = [...params];
+		const order = query.order === 'desc' ? 'DESC' : 'ASC';
+		// Without a search, the folders of this level come first, then its objects: one
+		// list that `offset` pages through, like an S3 listing with a delimiter.
 		let folders: { prefix: string; objects: number }[] = [];
-		let foldersTruncated = false;
+		let folderTotal = 0;
 		if (query.search) {
 			where.push('instr(lower(key), lower(?)) > 0');
 			params.push(query.search);
@@ -795,20 +836,33 @@ export class MinioObjectService {
 			const rest = 'substr(key, length(?) + 1)';
 			where.push(`instr(${rest}, '/') = 0 OR key = ?`);
 			params.push(prefix, prefix);
-			const found = db
-				.prepare(
-					`SELECT substr(r, 1, instr(r, '/')) AS folder, count(DISTINCT key) AS n FROM
-					(SELECT key, ${rest} AS r FROM versions ${scope.length ? `WHERE ${scope.join(' AND ')}` : ''})
-					WHERE instr(r, '/') > 0 AND r <> '' GROUP BY folder ORDER BY folder LIMIT ?`
-				)
-				.all(prefix, ...scopeParams, this.limits.maxFolders + 1) as { folder: string; n: number }[];
-			foldersTruncated = found.length > this.limits.maxFolders;
-			folders = found
-				.slice(0, this.limits.maxFolders)
-				.map(row => ({ prefix: prefix + row.folder, objects: row.n }));
+			const grouped = `SELECT substr(r, 1, instr(r, '/')) AS folder, count(DISTINCT key) AS n FROM
+				(SELECT key, ${rest} AS r FROM versions ${scope.length ? `WHERE ${scope.join(' AND ')}` : ''})
+				WHERE instr(r, '/') > 0 AND r <> '' GROUP BY folder`;
+			const countKey = `${query.versions === 'all' ? 'all' : 'latest'}\0${prefix}`;
+			entry.folderCounts ??= new Map();
+			let counted = entry.folderCounts.get(countKey);
+			if (counted === undefined) {
+				counted = (
+					db.prepare(`SELECT count(*) AS n FROM (${grouped})`).get(prefix, ...scopeParams) as {
+						n: number;
+					}
+				).n;
+				if (entry.folderCounts.size >= this.limits.folderCounts) entry.folderCounts.clear();
+				entry.folderCounts.set(countKey, counted);
+			}
+			folderTotal = counted;
+			// Folders follow the key order; sorting by size or time applies to objects only.
+			if (offset < folderTotal)
+				folders = (
+					db
+						.prepare(
+							`${grouped} ORDER BY folder ${query.sort && query.sort !== 'key' ? 'ASC' : order} LIMIT ? OFFSET ?`
+						)
+						.all(prefix, ...scopeParams, limit, offset) as { folder: string; n: number }[]
+				).map(row => ({ prefix: prefix + row.folder, objects: row.n }));
 		}
 		const clause = where.length ? `WHERE ${where.map(value => `(${value})`).join(' AND ')}` : '';
-		const order = query.order === 'desc' ? 'DESC' : 'ASC';
 		const sort =
 			query.sort === 'size'
 				? `coalesce(size, -1) ${order}, key, modified DESC, id`
@@ -818,18 +872,22 @@ export class MinioObjectService {
 		const total = (
 			db.prepare(`SELECT count(*) AS n FROM versions ${clause}`).get(...params) as { n: number }
 		).n;
-		const rows = db
-			.prepare(`SELECT * FROM versions ${clause} ORDER BY ${sort} LIMIT ? OFFSET ?`)
-			.all(...params, limit, offset) as Row[];
+		const room = limit - folders.length;
+		const rows = room
+			? (db
+					.prepare(`SELECT * FROM versions ${clause} ORDER BY ${sort} LIMIT ? OFFSET ?`)
+					.all(...params, room, Math.max(0, offset - folderTotal)) as Row[])
+			: [];
+		const end = offset + folders.length + rows.length;
 		return {
 			prefix,
 			counts: entry.counts!,
 			folders,
-			foldersTruncated,
+			folderTotal,
 			total,
 			offset,
 			limit,
-			nextOffset: offset + rows.length < total ? offset + rows.length : null,
+			nextOffset: end < folderTotal + total ? end : null,
 			items: rows.map(row => ({
 				id: row.id,
 				key: row.key,
