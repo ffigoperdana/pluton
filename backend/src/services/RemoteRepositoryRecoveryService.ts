@@ -88,7 +88,11 @@ export type ManagedSnapshotFiles = {
 	snapshotId: string;
 	index: ManagedSnapshotIndex;
 	readFile(itemPath: string, output: Writable): Promise<void>;
-	/** Includes are exact paths, optionally ending in `/**\/<name>`. */
+	/**
+	 * Includes are exact paths, optionally ending in `/**\/<name>`, or
+	 * `<dir>/<prefix>*\/**\/<name>`: below the children of `<dir>` whose names
+	 * start with `<prefix>`. Everything else is literal.
+	 */
 	restoreFiles(includes: string[], target: string): Promise<ManagedRestoreSummary>;
 };
 
@@ -1154,10 +1158,17 @@ export class RemoteRepositoryRecoveryService {
 								),
 							restoreFiles: async (includes, target) => {
 								for (const include of includes) {
-									const literal = include.replace(/\/\*\*\/(?=[^/]+$)/, '/');
-									if (/[*?[\]\\]/.test(literal))
-										throw new AppError(400, 'Unsupported snapshot restore filter.');
-									managedSnapshotPath(literal);
+									// `<dir>/<prefix>*/**/<name>` is checked as the path `<dir>/<name>` and
+									// the name `<prefix>_`, so a prefix such as `.` stays a valid name.
+									const prefixed = /^(\/.*)\/([^/]+)\*\/\*\*\/([^/]+)$/.exec(include);
+									const literals = prefixed
+										? [`${prefixed[1]}/${prefixed[3]}`, `${prefixed[1]}/${prefixed[2]}_`]
+										: [include.replace(/\/\*\*\/(?=[^/]+$)/, '/')];
+									for (const literal of literals) {
+										if (/[*?[\]\\]/.test(literal))
+											throw new AppError(400, 'Unsupported snapshot restore filter.');
+										managedSnapshotPath(literal);
+									}
 								}
 								const stat = await fs.lstat(target);
 								if (

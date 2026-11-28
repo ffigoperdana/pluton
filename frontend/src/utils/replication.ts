@@ -1,5 +1,5 @@
 import type { PlanReplicationSettings } from '../@types/plans';
-import type { BackupMirror } from '../@types/backups';
+import type { Backup, BackupMirror } from '../@types/backups';
 import { AGENT_S3_STORAGE_TYPES, managedReplicaStorageTypes } from './agentRepository.ts';
 import { APP_NAME } from './brand.ts';
 
@@ -39,6 +39,20 @@ export function replicationSettingsError(
       if (destination.storageId === primary.storageId && destination.storagePath === primary.storagePath)
          return 'A replication destination must be different from the primary repository.';
    }
+}
+
+/**
+ * How many replicas a backup should have. The server copies only a successful backup, so a
+ * failed or cancelled one counts only the mirrors it already has, such as a failover write.
+ * A backup still running counts the plan's destinations: its copies follow once it succeeds.
+ */
+export function expectedMirrors(
+   mirrors: BackupMirror[],
+   settings: PlanReplicationSettings | undefined,
+   backup?: Pick<Backup, 'status' | 'success'>,
+): number {
+   const unsuccessful = backup?.status === 'failed' || backup?.status === 'cancelled' || (backup?.status === 'completed' && backup.success === false);
+   return settings?.enabled && !unsuccessful ? Math.max(mirrors.length, settings.storages.length) : mirrors.length;
 }
 
 export function mirrorSummary(mirrors: BackupMirror[], expectedDestinations = mirrors.length) {

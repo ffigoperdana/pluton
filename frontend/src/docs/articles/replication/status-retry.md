@@ -2,6 +2,8 @@
 
 Periksa replica pada backup yang tepat, karena hasil primary dan hasil salinan tidak sama. **Complete** pada backup utama tetap dapat disertai **Redundancy incomplete**. Menyimpan konfigurasi, membuat antrean, atau menekan Retry belum membuktikan salinan selesai.
 
+Hanya backup yang sukses yang direplikasi. Backup **Failed** atau dibatalkan tidak punya snapshot untuk disalin, sehingga tidak menampilkan badge mirrors, kecuali backup itu punya catatan failover.
+
 ## Membuka rincian
 
 1. Buka plan → **Backups**. Periksa tanggal/zona waktu dan backup yang ingin diverifikasi.

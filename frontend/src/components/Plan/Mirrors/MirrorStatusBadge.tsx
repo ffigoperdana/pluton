@@ -1,23 +1,25 @@
 import { useState } from 'react';
-import { BackupMirror } from '../../../@types/backups';
+import { Backup, BackupMirror } from '../../../@types/backups';
 import Icon from '../../common/Icon/Icon';
 import classes from './MirrorStatusBadge.module.scss';
 import MirrorDetails from './MirrorDetails';
 import { PlanReplicationSettings } from '../../../@types';
-import { failoverSummary, mirrorSummary } from '../../../utils/replication';
+import { expectedMirrors, failoverSummary, mirrorSummary } from '../../../utils/replication';
 
 interface MirrorStatusBadgeProps {
    mirrors: BackupMirror[];
    planId: string;
    backupId: string;
+   /** The backup's result: a failed or cancelled backup is not replicated. */
+   backup?: Pick<Backup, 'status' | 'success'>;
    replicationSettings?: PlanReplicationSettings;
    managedAgent?: boolean;
 }
 
-const MirrorStatusBadge = ({ mirrors, planId, backupId, replicationSettings, managedAgent }: MirrorStatusBadgeProps) => {
+const MirrorStatusBadge = ({ mirrors, planId, backupId, backup, replicationSettings, managedAgent }: MirrorStatusBadgeProps) => {
    const [showMirrorDetails, setShowMirrorDetails] = useState(false);
-   const expected = replicationSettings?.enabled ? replicationSettings.storages.length : mirrors.length;
-   if (!mirrors.length && !expected) return null;
+   const expected = expectedMirrors(mirrors, replicationSettings, backup);
+   if (!expected) return null;
    const summary = mirrorSummary(mirrors, expected);
    const failover = failoverSummary(mirrors);
    const tooltip = failover ? `${failover.detail} ${summary.label}` : summary.label;
@@ -57,6 +59,7 @@ const MirrorStatusBadge = ({ mirrors, planId, backupId, replicationSettings, man
                mirrors={mirrors}
                planId={planId}
                backupId={backupId}
+               backup={backup}
                replicationSettings={replicationSettings}
                managedAgent={managedAgent}
                close={() => setShowMirrorDetails(false)}

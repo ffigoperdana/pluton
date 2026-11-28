@@ -27,6 +27,7 @@ import {
 	storedPartSize,
 	streamMinioVersion,
 } from '../utils/minioObjects/objectStream';
+import { planMetadataBatches, unitFiles } from '../utils/minioObjects/metadataBatches';
 
 export const MINIO_OBJECT_LIMITS = Object.freeze({
 	dataDirectories: 8,
@@ -34,8 +35,12 @@ export const MINIO_OBJECT_LIMITS = Object.freeze({
 	formatBytes: 64 * 1024,
 	/** One xl.meta; MinIO itself refuses far smaller files. */
 	metadataFileBytes: 64 * 1024 ** 2,
-	/** All xl.meta files of one bucket, restored to read them. */
-	metadataBytes: 2 * 1024 ** 3,
+	/** All xl.meta files of one bucket, restored batch by batch to read them. */
+	metadataBytes: 64 * 1024 ** 3,
+	/** xl.meta restored at once (metadataBatches.ts); the free disk a listing needs. */
+	metadataBatchBytes: 512 * 1024 ** 2,
+	/** Restic includes per batch: Restic matches every visited node against each. */
+	metadataBatchIncludes: 64,
 	diskReserve: 256 * 1024 ** 2,
 	maxVersions: 2_000_000,
 	maxBytes: 512 * 1024 ** 2,
@@ -123,6 +128,9 @@ type Entry = {
 	metadataFiles: number;
 	metadataBytes: number;
 	parsed: number;
+	/** The metadata batch being restored or read (1-based), of `batches`; 0 before planning. */
+	batch: number;
+	batches: number;
 	started: number;
 	used: number;
 	directory?: string;
@@ -384,6 +392,8 @@ export class MinioObjectService {
 			metadataFiles: entry?.metadataFiles || 0,
 			metadataBytes: entry?.metadataBytes || 0,
 			parsed: entry?.parsed || 0,
+			batch: entry?.batch || 0,
+			batches: entry?.batches || 0,
 			indexedEntries: entries,
 			elapsedMs: elapsedMs ?? (entry ? Date.now() - entry.started : 0),
 		};
@@ -499,6 +509,8 @@ export class MinioObjectService {
 			metadataFiles: bucket.objects,
 			metadataBytes: bucket.metadataBytes,
 			parsed: 0,
+			batch: 0,
+			batches: 0,
 			started: Date.now(),
 			used: Date.now(),
 			controller: new AbortController(),
@@ -553,12 +565,8 @@ export class MinioObjectService {
 				413,
 				'The metadata of this bucket is too large to list here. Restore the bucket folder instead.'
 			);
-		const disk = await fs.statfs(this.root);
-		if (disk.bavail * disk.bsize < entry.metadataBytes + this.limits.diskReserve)
-			throw new AppError(
-				507,
-				`Listing this bucket needs more free disk space on the ${BRAND_NAME} server.`
-			);
+		// Metadata is restored batch by batch; each batch is checked again below.
+		await this.assertFreeDisk(Math.min(entry.metadataBytes, this.limits.metadataBatchBytes));
 		entry.directory = path.join(this.root, `catalog-${crypto.randomBytes(12).toString('hex')}`);
 		const workspace = path.join(entry.directory, 'metadata');
 		await fs.mkdir(workspace, { recursive: true, mode: 0o700 });
@@ -639,44 +647,79 @@ export class MinioObjectService {
 						after = page[page.length - 1].path;
 					}
 
-				entry.phase = 'metadata-restore';
-				// Restic counts restored folders too; every file is checked against the index below.
-				if (named.files) await files.restoreFiles([`${bucketPath}/**/xl.meta`], workspace);
-				if (entry.controller.signal.aborted)
-					throw new AppError(409, 'The MinIO object list was cancelled.');
-
-				entry.phase = 'parsing';
-				for (let after: string | undefined; ; ) {
-					const page = index.filesNamedBelow(bucketPath, 'xl.meta', after, 512);
-					for (const file of page) {
-						const { folder, key } = objectFolder(file.path);
-						const local = resolvePathWithin(workspace, file.path.slice(1));
-						const stat = await fs.lstat(local).catch(() => undefined);
-						if (!stat?.isFile() || stat.size !== file.size)
-							throw new AppError(
-								422,
-								'Restoring the object metadata of this bucket was incomplete. Retry.'
-							);
-						if (file.size > this.limits.metadataFileBytes)
-							add(key, folder, [null], 'metadata-too-large');
-						else {
-							try {
-								const meta = parseXlMeta(await fs.readFile(local));
-								if (meta.versions.length) add(key, folder, meta.versions);
-							} catch (error) {
-								if (!(error instanceof XlMetaError)) throw error;
-								add(key, folder, [null], 'metadata-invalid');
-							}
-						}
-						// Inline object data lives in xl.meta; never keep it longer than parsing.
-						await fs.rm(local, { force: true });
-						entry.parsed++;
-					}
+				const cancelled = () => {
 					if (entry.controller.signal.aborted)
 						throw new AppError(409, 'The MinIO object list was cancelled.');
-					await yieldNow();
-					if (page.length < 512) break;
-					after = page[page.length - 1].path;
+				};
+				entry.phase = 'metadata-restore';
+				const batches = await planMetadataBatches(
+					index,
+					bucketPath,
+					named,
+					{
+						batchBytes: this.limits.metadataBatchBytes,
+						maxIncludes: this.limits.metadataBatchIncludes,
+					},
+					async () => {
+						cancelled();
+						await yieldNow();
+					}
+				);
+				// Units never overlap and select every xl.meta once; refuse a plan that does not.
+				if (batches.reduce((sum, batch) => sum + batch.files, 0) !== named.files)
+					throw new AppError(503, 'The MinIO object list is unavailable. Retry.');
+				entry.batches = batches.length;
+				await this.assertFreeDisk(batches.reduce((max, batch) => Math.max(max, batch.bytes), 0));
+
+				for (const [number, batch] of batches.entries()) {
+					if (!batch.files) continue;
+					entry.batch = number + 1;
+					entry.phase = 'metadata-restore';
+					await this.assertFreeDisk(batch.bytes);
+					// Restic needs an empty target; nothing of the previous batch remains.
+					await fs.rm(workspace, { recursive: true, force: true });
+					await fs.mkdir(workspace, { recursive: true, mode: 0o700 });
+					// Restic counts restored folders too; every file is checked against the index below.
+					await files.restoreFiles(batch.includes, workspace);
+					cancelled();
+
+					entry.phase = 'parsing';
+					let read = 0;
+					for (const unit of batch.units)
+						for (const page of unitFiles(index, unit)) {
+							for (const file of page) {
+								const { folder, key } = objectFolder(file.path);
+								const local = resolvePathWithin(workspace, file.path.slice(1));
+								const stat = await fs.lstat(local).catch(() => undefined);
+								if (!stat?.isFile() || stat.size !== file.size)
+									throw new AppError(
+										422,
+										'Restoring the object metadata of this bucket was incomplete. Retry.'
+									);
+								if (file.size > this.limits.metadataFileBytes)
+									add(key, folder, [null], 'metadata-too-large');
+								else {
+									try {
+										const meta = parseXlMeta(await fs.readFile(local));
+										if (meta.versions.length) add(key, folder, meta.versions);
+									} catch (error) {
+										if (!(error instanceof XlMetaError)) throw error;
+										add(key, folder, [null], 'metadata-invalid');
+									}
+								}
+								// Inline object data lives in xl.meta; never keep it longer than parsing.
+								await fs.rm(local, { force: true });
+								entry.parsed++;
+								read++;
+							}
+							cancelled();
+							await yieldNow();
+						}
+					if (read !== batch.files)
+						throw new AppError(
+							422,
+							'Restoring the object metadata of this bucket was incomplete. Retry.'
+						);
 				}
 				for (let after: string | undefined; ; ) {
 					const page = index.filesNamedBelow(bucketPath, 'xl.json', after, 512);
@@ -713,9 +756,19 @@ export class MinioObjectService {
 		entry.status = 'ready';
 		entry.used = Date.now();
 		planLogger('minio-objects').info(
-			{ ...entry.counts, elapsedMs: Date.now() - entry.started },
+			{ ...entry.counts, batches: entry.batches, elapsedMs: Date.now() - entry.started },
 			'MinIO object catalog ready.'
 		);
+	}
+
+	/** Free disk for restoring `bytes` of metadata, plus the reserve. */
+	private async assertFreeDisk(bytes: number) {
+		const disk = await fs.statfs(this.root);
+		if (disk.bavail * disk.bsize < bytes + this.limits.diskReserve)
+			throw new AppError(
+				507,
+				`Listing this bucket needs more free disk space on the ${BRAND_NAME} server.`
+			);
 	}
 
 	private select(entry: Entry, query: MinioObjectQuery) {

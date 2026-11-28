@@ -42,6 +42,11 @@ class FixtureSnapshots implements MinioSnapshotReader {
 	indexing = 0;
 	sessions = 0;
 	restores: string[][] = [];
+	/** Snapshot paths and bytes written by each restore call. */
+	restored: { paths: string[]; bytes: number }[] = [];
+	/** Runs before a restore call writes; may skip a file to simulate an incomplete restore. */
+	beforeRestore?: (call: number) => Promise<void> | void;
+	skipRestore?: (call: number, name: string) => boolean;
 	reads: string[] = [];
 	readonly cache: ManagedSnapshotIndexCache;
 	constructor(
@@ -117,27 +122,40 @@ class FixtureSnapshots implements MinioSnapshotReader {
 						}
 					},
 					restoreFiles: async (includes, target) => {
-						this.restores.push(includes);
+						// Like the recovery service: Restic restores into an empty workspace only.
+						if ((await fsp.readdir(target)).length)
+							throw new AppError(409, 'The restore workspace must be an empty private directory.');
+						const call = this.restores.push(includes);
+						await this.beforeRestore?.(call);
+						// Restic semantics: `**` spans zero or more folders, `*` stays within a name.
 						const patterns = includes.map(
 							include =>
 								new RegExp(
 									'^' +
 										include
 											.split('/**/')
-											.map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+											.map(part =>
+												part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\\\*/g, '[^/]*')
+											)
 											.join('/(?:.*/)?') +
 										'$'
 								)
 						);
-						let restored = 0;
+						const written = { paths: [] as string[], bytes: 0 };
+						this.restored.push(written);
 						for (const [name, entry] of this.entries)
-							if (entry.type === 'file' && patterns.some(pattern => pattern.test(name))) {
+							if (
+								entry.type === 'file' &&
+								patterns.some(pattern => pattern.test(name)) &&
+								!this.skipRestore?.(call, name)
+							) {
 								const local = path.join(target, ...name.slice(1).split('/'));
 								await fsp.mkdir(path.dirname(local), { recursive: true });
 								await fsp.writeFile(local, entry.data);
-								restored++;
+								written.paths.push(name);
+								written.bytes += entry.data.length;
 							}
-						return { files_restored: restored, bytes_restored: 0 };
+						return { files_restored: written.paths.length, bytes_restored: written.bytes };
 					},
 				})
 		);
@@ -175,6 +193,7 @@ describe('MinioObjectService', () => {
 		await setup();
 	});
 	afterEach(async () => {
+		jest.restoreAllMocks();
 		await service.close();
 		await snapshots.cache.close();
 		await fsp.rm(root, { recursive: true, force: true });
@@ -566,5 +585,176 @@ describe('MinioObjectService', () => {
 		});
 		const retried = await service.page('backup-01', { ...bucket('example-bucket'), retry: true });
 		expect(retried.status).toBe('indexing');
+	});
+
+	describe('metadata batches', () => {
+		const metadata = (name = 'example-bucket', entries = baseEntries()) =>
+			[...entries].filter(
+				([item, entry]) =>
+					entry.type === 'file' && item.startsWith(`${DATA}/${name}/`) && item.endsWith('/xl.meta')
+			);
+		const largest = () => Math.max(...metadata().map(([, entry]) => entry.data.length));
+		const total = () => metadata().reduce((sum, [, entry]) => sum + entry.data.length, 0);
+		/** Every version of a bucket, walked folder by folder. */
+		const everything = async (name: string) => {
+			const rows: unknown[][] = [];
+			const walk = async (prefix: string) => {
+				const page = await ready(bucket(name, { prefix, versions: 'all', limit: 500 }));
+				for (const item of page.items)
+					rows.push([item.key, item.versionId, item.latest, item.size, item.etag, item.status]);
+				for (const folder of page.folders) await walk(folder.prefix);
+			};
+			await walk('');
+			const sorted = rows.map(row => JSON.stringify(row)).sort();
+			return { counts: (await ready(bucket(name))).counts, rows: sorted };
+		};
+		const until = async <T>(probe: () => Promise<T | undefined>) => {
+			for (let attempt = 0; attempt < 400; attempt++) {
+				const value = await probe();
+				if (value !== undefined) return value;
+				await new Promise(resolve => setTimeout(resolve, 5));
+			}
+			throw new Error('condition not reached');
+		};
+		const batched = (extra: Partial<typeof MINIO_OBJECT_LIMITS> = {}) => ({
+			...MINIO_OBJECT_LIMITS,
+			metadataBatchBytes: largest(),
+			...extra,
+		});
+
+		it('restores a large bucket in bounded batches into the same catalog', async () => {
+			const whole = await everything('example-bucket');
+			expect(snapshots.restores).toEqual([[`${DATA}/example-bucket/**/xl.meta`]]);
+			await reset(baseEntries(), batched({ metadataBatchIncludes: 3 }));
+			expect(await everything('example-bucket')).toEqual(whole);
+			expect(total()).toBeGreaterThan(largest());
+			expect(snapshots.restores.length).toBeGreaterThan(1);
+			for (const includes of snapshots.restores) expect(includes.length).toBeLessThanOrEqual(3);
+			for (const call of snapshots.restored) expect(call.bytes).toBeLessThanOrEqual(largest());
+			// Every xl.meta restored exactly once, nothing else.
+			expect(snapshots.restored.flatMap(call => call.paths).sort()).toEqual(
+				metadata()
+					.map(([name]) => name)
+					.sort()
+			);
+			const catalogs = path.join(root, 'catalogs');
+			const [catalog] = await fsp.readdir(catalogs);
+			expect(await fsp.readdir(path.join(catalogs, catalog))).toEqual(['catalog.sqlite']);
+		});
+
+		it('reports the batch being restored and needs free disk for one batch, not the whole bucket', async () => {
+			const catalogs = path.join(root, 'catalogs');
+			const statfs = fsp.statfs.bind(fsp);
+			let free = largest() + MINIO_OBJECT_LIMITS.diskReserve;
+			jest.spyOn(fsp, 'statfs').mockImplementation((async (target: string, options?: any) => {
+				const value = await statfs(target, options);
+				return path.resolve(String(target)) === catalogs
+					? { ...value, bsize: 1, bavail: free }
+					: value;
+			}) as any);
+			expect(total() + MINIO_OBJECT_LIMITS.diskReserve).toBeGreaterThan(free);
+			await reset(baseEntries(), batched());
+			let release!: () => void;
+			const gate = new Promise<void>(resolve => (release = resolve));
+			snapshots.beforeRestore = call => (call === 2 ? gate : undefined);
+			const progress = await until(async () => {
+				const page = await service.page('backup-01', bucket('example-bucket'));
+				return page.status === 'indexing' && page.progress.batch === 2 ? page.progress : undefined;
+			});
+			expect(progress).toMatchObject({
+				phase: 'metadata-restore',
+				batch: 2,
+				metadataFiles: 11,
+				metadataBytes: total(),
+			});
+			expect(progress.batches).toBeGreaterThan(2);
+			release();
+			expect((await ready(bucket('example-bucket'))).counts.objects).toBe(11);
+
+			// Less free disk than one batch: refused before anything is restored.
+			free = largest() - 1 + MINIO_OBJECT_LIMITS.diskReserve;
+			await reset(baseEntries(), batched());
+			await expect(ready(bucket('example-bucket'))).rejects.toMatchObject({ statusCode: 507 });
+			expect(snapshots.restores).toEqual([]);
+		});
+
+		it('splits a folder of many objects by name prefix, and restores one with unusual names whole', async () => {
+			const entries = baseEntries();
+			const meta = entries.get(`${DATA}/example-bucket/hello.txt/xl.meta`)!.data;
+			const wide = `${DATA}/wide-bucket`;
+			entries.set(wide, { ...dir(), path: wide });
+			entries.set(`${wide}/uploads`, { ...dir(), path: '' });
+			const names = Array.from(
+				{ length: 24 },
+				(_, i) => `${'0123456789abcdef'[i % 16]}${i.toString(16).padStart(2, '0')}.txt`
+			);
+			const add = (target: Map<string, FixtureEntry>, name: string) => {
+				target.set(`${wide}/uploads/${name}`, { ...dir(), path: '' });
+				target.set(`${wide}/uploads/${name}/xl.meta`, file(meta));
+			};
+			for (const name of names) add(entries, name);
+			const limits = {
+				...MINIO_OBJECT_LIMITS,
+				metadataBatchBytes: meta.length * 4,
+				metadataBatchIncludes: 8,
+			};
+			await reset(entries, limits);
+			const query = { dataDir: DATA, bucket: 'wide-bucket', prefix: 'uploads/' };
+			const page = await ready(query);
+			expect(page.counts.objects).toBe(24);
+			expect(page.items.map(item => item.key).sort()).toEqual(
+				names.map(name => `uploads/${name}`).sort()
+			);
+			expect(snapshots.restores).toHaveLength(6);
+			for (const include of snapshots.restores.flat())
+				expect(include).toMatch(
+					/^\/srv\/example-app\/minio\/wide-bucket\/uploads\/[0-9a-f]\*\/\*\*\/xl\.meta$/
+				);
+			for (const call of snapshots.restored)
+				expect(call.bytes).toBeLessThanOrEqual(meta.length * 4);
+
+			// A name starting with a glob character cannot be written into an include.
+			const unusual = new Map(entries);
+			add(unusual, '[draft].txt');
+			await reset(unusual, limits);
+			const whole = await ready(query);
+			expect(whole.counts.objects).toBe(25);
+			expect(whole.items.map(item => item.key)).toContain('uploads/[draft].txt');
+			expect(snapshots.restores).toEqual([[`${wide}/uploads/**/xl.meta`]]);
+		});
+
+		it('fails when a later batch is incomplete and keeps nothing on disk', async () => {
+			await reset(baseEntries(), batched());
+			let skipped = false;
+			snapshots.skipRestore = call => call === 2 && !skipped && (skipped = true);
+			await expect(ready(bucket('example-bucket'))).rejects.toMatchObject({
+				statusCode: 422,
+				message: expect.stringMatching(/incomplete/),
+			});
+			expect(snapshots.restores).toHaveLength(2);
+			expect(await fsp.readdir(path.join(root, 'catalogs'))).toEqual([]);
+		});
+
+		it('stops between batches when the listing is cancelled', async () => {
+			await reset(baseEntries(), batched());
+			let release!: () => void;
+			const gate = new Promise<void>(resolve => (release = resolve));
+			snapshots.beforeRestore = call => (call === 2 ? gate : undefined);
+			await service.page('backup-01', bucket('example-bucket'));
+			await until(async () => (snapshots.restores.length === 2 ? true : undefined));
+			await service.close();
+			release();
+			const error = await until(() =>
+				service.page('backup-01', bucket('example-bucket')).then(
+					() => undefined,
+					(reason: unknown) => reason as AppError
+				)
+			);
+			expect(error).toMatchObject({ statusCode: 409, message: expect.stringMatching(/cancelled/) });
+			expect(snapshots.restores).toHaveLength(2);
+			await until(async () =>
+				(await fsp.readdir(path.join(root, 'catalogs'))).length ? undefined : true
+			);
+		});
 	});
 });

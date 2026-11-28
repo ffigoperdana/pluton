@@ -73,18 +73,60 @@ The plan's primary repository is read, as for Browse.
    per snapshot. `GET /api/backups/:id/details` reports `minioObjects: true` for
    completed Managed Agent snapshots; Browse then asks and shows the
    **MinIO objects** tab when a data folder was found.
-2. **Bucket catalog** (`GET /api/backups/:id/minio/objects`). One restic
-   restore with the single include `<data>/<bucket>/**/xl.meta` into a private
-   workspace under `<data>/minio-catalogs/` (refused when the data folder path
-   holds glob characters, when a folder is named `xl.meta`, above 2 GiB of
-   metadata, or without that much free disk plus 256 MiB). Each restored file
-   must match the size in the index; Restic's `files_restored` also counts the
+2. **Bucket catalog** (`GET /api/backups/:id/minio/objects`). Restic restores
+   of the bucket's `xl.meta` files into a private workspace under
+   `<data>/minio-catalogs/`, one batch at a time (refused when the data folder
+   path holds glob characters, when a folder is named `xl.meta`, or above
+   64 GiB of metadata). MinIO keeps the data of small objects inside `xl.meta`,
+   so a bucket of a few hundred thousand objects can hold many GiB of metadata.
+   Restoring it at once would need that much free disk.
+
+   Batches (`backend/src/utils/minioObjects/metadataBatches.ts`) are planned
+   from the snapshot index alone and hold at most 512 MiB of `xl.meta` and 64
+   includes:
+   - A bucket that fits keeps the single include `<data>/<bucket>/**/xl.meta`.
+   - A larger bucket is split by folder: `<dir>/**/xl.meta`.
+   - A folder with very many children is split by the leading characters of
+     their names: `<dir>/<prefix>*/**/xl.meta`. This applies, for example, to
+     300,000 objects without a key prefix, and keeps the number of includes per
+     restore small, since Restic matches every visited node against every
+     include.
+   - An object stored at a split folder itself gets its exact
+     `<dir>/xl.meta`.
+
+   Includes never overlap, and their files add up to the bucket's count, which
+   is checked before restoring. A name starting with a glob character or a
+   character a snapshot path refuses cannot be written into an include, so that
+   folder or prefix group is restored whole, as one larger batch.
+
+   `ManagedSnapshotFiles.restoreFiles` accepts exactly these three forms, and
+   checks the prefix form as the path `<dir>/<name>` plus the name
+   `<prefix>_`, so a prefix such as `.` (keys starting with a dot) remains
+   valid. Free disk for the largest batch plus 256 MiB is required before the
+   first restore and checked again before each batch.
+
+   After each restore, every file of the batch, listed from the index with the
+   same selection as its include, must match the size in the index, and the
+   batch's file count must match. Restic's `files_restored` also counts the
    folders it creates, so it is not used as proof. (Checked with restic 0.19.1
    on the fixture: the include restores exactly the 11 `xl.meta` files of
-   `example-bucket`, no part file.) Each `xl.meta` is parsed into a SQLite
-   catalog of versions (key, version ID, size, time, ETag, content type, parts,
-   status) and deleted at once; inline object data is never kept. Phases
-   `waiting`, `metadata-restore`, `parsing` are reported with counts.
+   `example-bucket`, no part file.)
+
+   The three forms were also checked with restic 0.19.1 on a synthetic tree in
+   a disposable container:
+   - `<dir>/ab*/**/xl.meta` selects the children `ab`, `abc` and `abd`, but not
+     `a`, `a-b` or `a.b`.
+   - `<dir>/.*/**/xl.meta` selects names starting with a dot.
+   - `<dir>/x*/**/xl.meta` does not select `<dir>/xl.meta`.
+   - Prefixes outside ASCII (`é*`, `😀*`) and several includes in one restore
+     work.
+   - No part file is restored.
+
+   Each `xl.meta` is parsed into a SQLite catalog of versions (key, version
+   ID, size, time, ETag, content type, parts, status) and deleted at once; the
+   workspace is emptied before the next batch, and inline object data is never
+   kept. Phases `waiting`, `metadata-restore` and `parsing` are reported with
+   counts, along with `batch` of `batches`.
 3. **Download** (`GET|HEAD /api/backups/:id/minio/objects/:objectId/download`).
    `HEAD` answers from the catalog. `GET` reads that object's `xl.meta` again
    (exact `restic dump`), requires the version to be unchanged from the catalog,
@@ -115,7 +157,8 @@ without adding protection.
 | Limit | Value |
 | --- | --- |
 | Data folders detected per snapshot | 8 |
-| Metadata restored per bucket catalog | 2 GiB, plus 256 MiB free disk |
+| Metadata restored per bucket catalog | 64 GiB, in batches of at most 512 MiB and 64 includes |
+| Free disk for a catalog | the largest batch plus 256 MiB, checked before each batch |
 | Versions per catalog | 2,000,000 (413 above) |
 | Catalog database | 512 MiB |
 | One `xl.meta` | 64 MiB |
@@ -123,8 +166,11 @@ without adding protection.
 | Concurrent catalog builds / object downloads | 1 / 2 |
 | Page size | 100 by default, at most 500; folders at most 1,000 per level |
 
-The snapshot index bound (1,000,000 entries) applies first: a bucket with
-about 300,000 objects in part files fills it.
+The snapshot index bound (2,000,000 entries) applies first: a bucket with
+about 500,000 objects in part files fills it. With keys of about 50
+characters, the catalog database takes about 420 bytes per version with its
+two indexes (measured with 200,000 synthetic rows), so its 512 MiB bound holds
+roughly 1,200,000 versions before answering `507`; longer keys hold fewer.
 
 ## Not covered
 
@@ -158,7 +204,18 @@ uploaded file, used as the oracle for downloads. Docker Hub no longer serves
 - `backend/__tests__/services/MinioObjectService.test.ts`: a real
   `ManagedSnapshotIndex` over the fixture with a restore that honours the
   include pattern: detection, folders/search/sort/versions, downloads, refusals,
-  limits, damaged and `xl.json` objects, retry.
+  limits, damaged and `xl.json` objects, retry. Batches: the same catalog as a
+  single restore, every `xl.meta` restored once and each restore within the
+  batch size, progress per batch, free disk for one batch instead of the whole
+  bucket, prefix includes for a wide folder and a whole restore when a name
+  starts with a glob character, an incomplete later batch, cancellation
+  between batches.
+- `backend/__tests__/utils/minioObjects/metadataBatches.test.ts`: plans over a
+  real index, checked against a Restic-style include matcher. Every `xl.meta`
+  is selected by exactly one include, each unit lists exactly what its include
+  selects, and the limits hold. Cases cover nested folders, wide folders,
+  names that are prefixes of others, a leading dot, names outside ASCII, glob
+  characters and cancellation.
 - `backend/__tests__/routes/backups.test.ts`, the new case in
   `RemoteRepositoryRecoveryService.test.ts` and `frontend/__tests__/minioObjects.test.ts`.
 

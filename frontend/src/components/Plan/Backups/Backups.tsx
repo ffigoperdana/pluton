@@ -40,6 +40,7 @@ import SnapshotDetails from './SnapshotDetails';
 import SnapshotExplorerModal from '../SnapshotViewer/SnapshotExplorerModal';
 import type { ChangeFilter } from '../../../utils/snapshotReview';
 import { onActivateKey } from '../../../utils/keyboard';
+import { expectedMirrors } from '../../../utils/replication';
 
 const DownloadLabel = ({ download, downloadBackup }: { download: Backup['download']; downloadBackup: () => void }) => {
    if (download?.status === 'started') {
@@ -298,11 +299,12 @@ const Backups = ({
                                  <Icon type="bolt" size={14} />
                               </span>
                            )}
-                           {(snapshot.mirrors?.length || (replicationSettings?.enabled && replicationSettings.storages.length > 0)) && (
+                           {expectedMirrors(snapshot.mirrors || [], replicationSettings, snapshot) > 0 && (
                               <MirrorStatusBadge
                                  mirrors={snapshot.mirrors || []}
                                  planId={planId}
                                  backupId={id}
+                                 backup={snapshot}
                                  replicationSettings={replicationSettings}
                                  managedAgent={isRemoteManaged}
                               />

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { failoverSummary, hasPendingMirrors, mirrorSummary, needsReplicationOffConfirmation, replicationOffNotice, replicationSettingsError } from '../src/utils/replication.ts';
+import { expectedMirrors, failoverSummary, hasPendingMirrors, mirrorSummary, needsReplicationOffConfirmation, replicationOffNotice, replicationSettingsError } from '../src/utils/replication.ts';
 import type { PlanReplicationSettings } from '../src/@types/plans.ts';
 
 const require = createRequire(new URL('../package.json', import.meta.url));
@@ -59,6 +59,17 @@ test('primary success never implies complete redundancy; missing destination res
    assert.equal(mirrorSummary([], 2).incomplete, true);
    const failed = { ...destination(2), status: 'failed' as const };
    assert.deepEqual(mirrorSummary([completed, failed], 2), { state: 'failed', label: 'Redundancy incomplete: 1/2 mirrors complete', incomplete: true });
+});
+
+test('only a successful or running backup expects the plan replicas; an unsuccessful one keeps its recorded mirrors', () => {
+   for (const backup of [undefined, { status: 'completed' as const, success: true }, { status: 'started' as const }, { status: 'retrying' as const }])
+      assert.equal(expectedMirrors([], settings(2), backup), 2);
+   const unsuccessful = [{ status: 'failed' as const }, { status: 'cancelled' as const }, { status: 'completed' as const, success: false }];
+   for (const backup of unsuccessful) assert.equal(expectedMirrors([], settings(2), backup), 0);
+   // A failover write is recorded on the failed backup and stays visible.
+   const failover = { ...destination(1), status: 'pending' as const };
+   for (const backup of unsuccessful) assert.equal(expectedMirrors([failover], settings(2), backup), 1);
+   assert.equal(expectedMirrors([failover], { ...settings(2), enabled: false }, { status: 'completed', success: true }), 1);
 });
 
 test('replica history refreshes only while a durable copy is pending or running', () => {
@@ -255,6 +266,14 @@ test('actual missing mirror badge warns instead of showing success or hiding the
    try {
       assert.match(view.text(), /Redundancy incomplete/);
       assert.equal(view.dom.window.document.querySelector('button')!.getAttribute('aria-label'), 'Replication pending: 1/1 mirrors incomplete');
+   } finally { await view.cleanup(); }
+});
+
+test('actual badge stays hidden for a failed backup, which is never replicated', async () => {
+   const view = await fixture(Badge, { mirrors: [], backup: { status: 'failed' }, replicationSettings: settings(1), planId: 'plan-01', backupId: 'backup-01' });
+   try {
+      assert.doesNotMatch(view.text(), /Redundancy incomplete/);
+      assert.equal(view.dom.window.document.querySelector('button'), null);
    } finally { await view.cleanup(); }
 });
 

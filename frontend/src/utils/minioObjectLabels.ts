@@ -35,7 +35,11 @@ export function minioProgressText(progress: MinioProgress, bytes: (value: number
       case 'waiting':
          return 'Waiting for another bucket list to finish…';
       case 'metadata-restore':
-         return `Restoring the object metadata: ${progress.metadataFiles.toLocaleString()} xl.meta files (${bytes(progress.metadataBytes)})`;
+         return `Restoring the object metadata${
+            progress.batches && progress.batches > 1 && progress.batch
+               ? `, batch ${progress.batch.toLocaleString()} of ${progress.batches.toLocaleString()}`
+               : ''
+         }: ${progress.metadataFiles.toLocaleString()} xl.meta files (${bytes(progress.metadataBytes)})`;
       case 'parsing':
          return `Reading object metadata: ${progress.parsed.toLocaleString()} of ${progress.metadataFiles.toLocaleString()}`;
    }

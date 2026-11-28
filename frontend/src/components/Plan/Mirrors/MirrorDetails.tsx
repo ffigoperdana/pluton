@@ -6,10 +6,11 @@ import { formatBytes, formatDuration } from '../../../utils';
 import Icon from '../../common/Icon/Icon';
 import Modal from '../../common/Modal/Modal';
 import classes from './MirrorDetails.module.scss';
-import { failoverSummary, mirrorStatusLabel, mirrorSummary } from '../../../utils/replication';
+import { expectedMirrors, failoverSummary, mirrorStatusLabel, mirrorSummary } from '../../../utils/replication';
 
 interface MirrorDetailsProps {
    mirrors: Backup['mirrors'];
+   backup?: Pick<Backup, 'status' | 'success'>;
    replicationSettings?: PlanReplicationSettings;
    managedAgent?: boolean;
    backupId: string;
@@ -18,9 +19,9 @@ interface MirrorDetailsProps {
    close: () => void;
 }
 
-const MirrorDetails = ({ mirrors = [], replicationSettings, managedAgent, backupId, backupTitle, planId, close }: MirrorDetailsProps) => {
+const MirrorDetails = ({ mirrors = [], backup, replicationSettings, managedAgent, backupId, backupTitle, planId, close }: MirrorDetailsProps) => {
    const retryReplicationsMutation = useRetryFailedReplications();
-   const summary = mirrorSummary(mirrors, replicationSettings?.enabled ? replicationSettings.storages.length : mirrors.length);
+   const summary = mirrorSummary(mirrors, expectedMirrors(mirrors, replicationSettings, backup));
 
    const retryReplication = (backupId: string, replicationId: string) => {
       toast.promise(retryReplicationsMutation.mutateAsync({ backupId, planId, replicationId }), {
