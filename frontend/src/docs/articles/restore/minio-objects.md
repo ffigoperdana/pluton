@@ -15,7 +15,7 @@ Tidak ada pengaturan tambahan. Folder data MinIO dikenali otomatis dari isi snap
 1. Buka plan → tab **Backups**, lalu klik **Browse** pada backup **Complete** yang dipilih.
 2. Tunggu indeks snapshot selesai disiapkan. Jika snapshot memuat folder data MinIO, tab **MinIO objects** muncul di samping **Files**.
 3. Buka tab **MinIO objects**. Bila snapshot memuat lebih dari satu folder data, pilih foldernya terlebih dahulu.
-4. Pilih bucket. Saat bucket pertama kali dibuka, GoRecover memulihkan semua berkas `xl.meta` bucket itu ke workspace privat di server, membaca metadatanya, lalu langsung menghapus berkas tersebut. Progresnya tampil di layar. Daftar yang sudah siap disimpan sementara di server sehingga pembukaan berikutnya langsung tampil.
+4. Pilih bucket. Saat bucket pertama kali dibuka, GoRecover memulihkan berkas `xl.meta` bucket itu ke workspace privat di server, membaca metadatanya, lalu langsung menghapus berkas tersebut. Bucket besar dikerjakan per batch (paling besar 512 MiB metadata): satu batch dipulihkan, dibaca, dan dihapus, baru batch berikutnya dimulai. Progresnya tampil di layar, termasuk batch yang sedang dipulihkan. Daftar yang sudah siap disimpan sementara di server sehingga pembukaan berikutnya langsung tampil.
 5. Telusuri folder seperti di S3: klik nama folder, atau gunakan breadcrumb di atas tabel untuk naik kembali. Kolom pencarian mencari bagian key di dalam folder yang sedang dibuka.
 6. Urutkan berdasarkan **Key**, **Size**, atau **Last modified (UTC)** dengan mengklik judul kolom.
 
@@ -58,8 +58,10 @@ Bila seluruh folder data berasal dari deployment multi-drive (`format.json` bert
 
 - Fitur ini hanya membaca. Tidak ada yang ditulis ke repository, ke host Agent, atau ke MinIO yang sedang berjalan.
 - Metadata yang dipulihkan untuk membuat daftar disimpan di workspace privat server dan dihapus segera setelah dibaca. Berkas `xl.meta` dapat berisi data objek kecil, tetapi data itu tidak pernah disimpan di daftar. Daftar hanya memuat key, version ID, ukuran, waktu, ETag, content type, dan status.
-- Metadata satu bucket paling besar 2 GiB, dan server perlu ruang kosong sebesar metadata itu ditambah 256 MiB. Satu daftar memuat paling banyak 2.000.000 versi. Server menyimpan paling banyak tiga daftar dan menghapusnya setelah 12 jam tidak dipakai atau saat GoRecover dimulai ulang.
-- Batas indeks snapshot Browse (1.000.000 entri) tetap berlaku. Setiap objek yang disimpan dalam part file memakai sekitar empat entri.
+- MinIO menyimpan isi objek kecil di dalam `xl.meta`, sehingga metadata bucket berisi ratusan ribu objek bisa mencapai beberapa GiB. Metadata satu bucket paling besar 64 GiB. Metadata dipulihkan per batch 512 MiB, jadi server cukup punya ruang kosong untuk satu batch ditambah 256 MiB, bukan untuk seluruh metadata bucket. Setiap batch adalah satu restore Restic, sehingga bucket besar butuh waktu lebih lama.
+- Folder dengan sangat banyak objek dipecah berdasarkan huruf awal nama objek. Nama yang diawali karakter `*`, `?`, `[`, `]`, atau `\` tidak dapat dipilih per awalan, sehingga kelompok tersebut, atau seluruh folder bila karakter itu berada di huruf pertama, dipulihkan sekaligus. Kelompok seperti ini butuh ruang kosong sebesar metadatanya.
+- Satu daftar memuat paling banyak 2.000.000 versi. Server menyimpan paling banyak tiga daftar dan menghapusnya setelah 12 jam tidak dipakai atau saat GoRecover dimulai ulang.
+- Batas indeks snapshot Browse (2.000.000 entri) tetap berlaku. Setiap objek yang disimpan dalam part file memakai sekitar empat entri.
 - Backup dibuat ketika MinIO masih berjalan. Objek yang sedang ditulis saat backup berlangsung bisa tercatat di `xl.meta` tanpa part file yang lengkap. Objek seperti itu ditolak dengan pesan yang jelas, bukan diunduh sebagian.
 - Untuk memulihkan seluruh bucket atau seluruh deployment, tetap gunakan [restore ke staging](/docs/restore/staging) atau [restore ke host Agent](/docs/restore/agent-host), lalu jalankan MinIO pada hasilnya.
 
@@ -67,8 +69,8 @@ Bila seluruh folder data berasal dari deployment multi-drive (`format.json` bert
 
 | Pesan | Arti |
 | --- | --- |
-| The metadata of this bucket is too large to list here | Total `xl.meta` bucket melebihi 2 GiB. Pulihkan folder bucket lewat staging. |
-| Listing this bucket needs more free disk space | Ruang kosong server tidak cukup untuk memulihkan metadata bucket. Kosongkan ruang disk lalu klik **Retry**. |
+| The metadata of this bucket is too large to list here | Total `xl.meta` bucket melebihi 64 GiB. Pulihkan folder bucket ke host Agent atau staging. |
+| Listing this bucket needs more free disk space | Ruang kosong server tidak cukup untuk satu batch metadata (512 MiB, atau satu kelompok yang harus dipulihkan sekaligus) ditambah 256 MiB. Kosongkan ruang disk lalu klik **Retry**. |
 | This bucket holds a folder named xl.meta | Struktur bucket tidak biasa sehingga metadata tidak dapat dipilih dengan aman. Pulihkan folder bucket lewat staging. |
 | A part file of this object is missing or incomplete in the snapshot | Objek kemungkinan sedang ditulis saat backup berjalan. Coba snapshot lain. |
 | The object metadata differs from the catalog | Daftar sudah tidak sesuai dengan snapshot. Buka bucket lagi lalu ulangi unduhan. |

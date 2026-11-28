@@ -290,20 +290,50 @@ describe('Phase 4 remote managed repository recovery', () => {
 				});
 				await expect(files.readFile('/srv/example-app/nested', output)).rejects.toMatchObject({ statusCode: 404 });
 				await expect(files.readFile('/srv/example-app/../etc', output)).rejects.toMatchObject({ statusCode: 400 });
-				for (const include of ['/srv/*/x', '/srv/[a]/x', '/srv/**/a/**/b', 'srv/**/xl.meta', '/srv/a\\b'])
+				for (const include of [
+					'/srv/*/x',
+					'/srv/[a]/x',
+					'/srv/**/a/**/b',
+					'srv/**/xl.meta',
+					'/srv/a\\b',
+					// The name-prefix form needs a literal prefix and nothing else.
+					'/srv/*/**/xl.meta',
+					'/srv/a**/**/xl.meta',
+					'/srv/a*/xl.meta',
+					'/srv/a*/b/**/xl.meta',
+					'/srv/a?*/**/xl.meta',
+					'/srv/a\u0001*/**/xl.meta',
+					'/srv/../a*/**/xl.meta',
+					'/srv/a*/**/../xl.meta',
+				])
 					await expect(files.restoreFiles([include], target)).rejects.toMatchObject({ statusCode: 400 });
 				await fs.writeFile(path.join(target, 'left-over'), 'x');
 				await expect(files.restoreFiles(['/srv/example-app/**/xl.meta'], target)).rejects.toMatchObject({
 					statusCode: 409,
 				});
 				await fs.rm(path.join(target, 'left-over'));
+				const prefixed = path.join(scratch, 'prefixed');
+				await fs.mkdir(prefixed);
+				const selected = [
+					'/srv/example-app/a1*/**/xl.meta',
+					// Object keys may start with a dot; `.*` selects names that start with one.
+					'/srv/example-app/.*/**/xl.meta',
+					'/srv/example-app/nested/xl.meta',
+				];
+				await files.restoreFiles(selected, prefixed);
 				return files.restoreFiles(['/srv/example-app/**/xl.meta'], target);
 			},
 			new AbortController().signal
 		);
 		expect(Buffer.concat(chunks).toString()).toBe('fixture');
-		expect(session.restore).toHaveBeenCalledTimes(1);
-		expect(session.restore).toHaveBeenCalledWith(snapshotId, ['/srv/example-app/**/xl.meta'], target);
+		expect(session.restore).toHaveBeenCalledTimes(2);
+		expect(session.restore).toHaveBeenNthCalledWith(
+			1,
+			snapshotId,
+			['/srv/example-app/a1*/**/xl.meta', '/srv/example-app/.*/**/xl.meta', '/srv/example-app/nested/xl.meta'],
+			path.join(scratch, 'prefixed')
+		);
+		expect(session.restore).toHaveBeenLastCalledWith(snapshotId, ['/srv/example-app/**/xl.meta'], target);
 		expect(result).toBeDefined();
 		output.end();
 	});

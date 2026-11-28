@@ -89,7 +89,11 @@ test('accepts a verified object page only for the request it answers', () => {
       progress: { phase: 'metadata-restore', metadataFiles: 11, metadataBytes: 13_000, parsed: 0, indexedEntries: 0, elapsedMs: 9 },
    };
    assert.deepEqual(parseMinioObjectPage({ result: indexing }, request), indexing);
+   const batched = { ...indexing, progress: { ...indexing.progress, batch: 2, batches: 5 } };
+   assert.deepEqual(parseMinioObjectPage({ result: batched }, request), batched);
    for (const broken of [
+      { ...indexing, progress: { ...indexing.progress, batch: -1, batches: 5 } },
+      { ...indexing, progress: { ...indexing.progress, batch: 1, batches: '5' } },
       { ...ready, bucket: 'other-bucket' },
       { ...ready, prefix: '' },
       { ...ready, offset: 100 },
@@ -213,7 +217,13 @@ test('labels statuses, storage, progress, data folders and paths', () => {
    const bytes = (value: number) => `${value} B`;
    const progress = { metadataFiles: 11, metadataBytes: 13_000, parsed: 4, indexedEntries: 120, elapsedMs: 0 };
    assert.match(minioProgressText({ ...progress, phase: 'snapshot-index' }, bytes), /120 entries/);
-   assert.match(minioProgressText({ ...progress, phase: 'metadata-restore' }, bytes), /11 xl\.meta files \(13000 B\)/);
+   assert.match(minioProgressText({ ...progress, phase: 'metadata-restore' }, bytes), /metadata: 11 xl\.meta files \(13000 B\)/);
+   assert.match(minioProgressText({ ...progress, phase: 'metadata-restore', batch: 0, batches: 0 }, bytes), /metadata: 11 xl\.meta/);
+   assert.match(minioProgressText({ ...progress, phase: 'metadata-restore', batch: 1, batches: 1 }, bytes), /metadata: 11 xl\.meta/);
+   assert.match(
+      minioProgressText({ ...progress, phase: 'metadata-restore', batch: 2, batches: 5 }, bytes),
+      /metadata, batch 2 of 5: 11 xl\.meta files/,
+   );
    assert.match(minioProgressText({ ...progress, phase: 'parsing' }, bytes), /4 of 11/);
    assert.match(minioProgressText({ ...progress, phase: 'waiting' }, bytes), /Waiting/);
    assert.equal(minioDataDirectoryProblem({ format: 'xl-single', drives: 1, supported: true }), null);

@@ -68,6 +68,9 @@ export type MinioProgress = {
    metadataFiles: number;
    metadataBytes: number;
    parsed: number;
+   /** Metadata batch being restored or read (1-based) of `batches`; absent or 0 before planning. */
+   batch?: number;
+   batches?: number;
    indexedEntries: number;
    elapsedMs: number;
 };
@@ -175,7 +178,8 @@ export function parseMinioObjectPage(data: unknown, query: MinioObjectQuery): Mi
       page?.status === 'indexing' &&
       retryAfter(page.retryAfterMs) &&
       PHASES.includes(progress?.phase as string) &&
-      ['metadataFiles', 'metadataBytes', 'parsed', 'indexedEntries', 'elapsedMs'].every((key) => count(progress?.[key]))
+      ['metadataFiles', 'metadataBytes', 'parsed', 'indexedEntries', 'elapsedMs'].every((key) => count(progress?.[key])) &&
+      ['batch', 'batches'].every((key) => progress?.[key] === undefined || count(progress[key]))
    )
       return page as MinioObjectPage;
    const prefix = query.prefix || '';

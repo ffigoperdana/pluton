@@ -2,6 +2,12 @@
 
 Halaman ini merangkum fitur yang ada pada source saat panduan ditulis. Halaman ini bukan feed rilis live atau bukti bahwa source tersebut sudah terpasang di suatu server.
 
+## Daftar objek MinIO untuk bucket besar
+
+Tab **MinIO objects** kini dapat menampilkan bucket yang metadatanya lebih dari 2 GiB. Sebelumnya bucket seperti ini ditolak dengan pesan _The metadata of this bucket is too large to list here_. MinIO menyimpan isi objek kecil di dalam `xl.meta`, sehingga bucket berisi ratusan ribu objek mudah melewati 2 GiB. Selama ini semua `xl.meta` dipulihkan sekaligus ke server sebelum dibaca.
+
+Kini metadata dipulihkan per batch, paling besar 512 MiB per batch. Setiap batch dibaca lalu dihapus sebelum batch berikutnya dimulai. Pembagian batch ditentukan dari indeks snapshot: per folder, dan untuk folder dengan sangat banyak objek, per huruf awal nama objek. Server cukup punya ruang kosong untuk satu batch ditambah 256 MiB. Batas total metadata satu bucket naik menjadi 64 GiB. Progres menampilkan batch yang sedang dipulihkan. Bucket kecil tetap dipulihkan dengan satu restore seperti sebelumnya.
+
 ## Index Browse disiapkan setelah backup
 
 Snapshot besar (minimal 100.000 file dan folder) kini di-index otomatis setelah backup-nya selesai, sehingga Browse langsung siap tanpa menunggu indexing. Index hanya disiapkan saat tidak ada backup yang berjalan dan tidak ada replikasi yang sedang mentransfer, dan dikerjakan satu per satu. Jika backup atau replikasi dimulai, pembangunan index dihentikan dan diantrekan ulang. Jika seseorang membuka Browse snapshot lain, permintaan itu didahulukan. Data yang sudah diunduh ke cache restic tetap tersimpan, jadi percobaan berikutnya cepat.
