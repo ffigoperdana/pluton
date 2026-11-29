@@ -57,8 +57,10 @@ $mono: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospa
 .unavailable {
    color: var(--error-text-color);
 }
-.notice {
-   padding: 8px 20px;
-   font-size: 0.75rem;
-   color: var(--content-text-color-light);
+.actions {
+   display: flex;
+   flex-wrap: wrap;
+   justify-content: center;
+   align-items: center;
+   gap: 8px;
 }

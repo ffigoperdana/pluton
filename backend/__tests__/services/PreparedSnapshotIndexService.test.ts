@@ -188,4 +188,113 @@ describe('PreparedSnapshotIndexService', () => {
 		await service.tick();
 		expect(prepare).toHaveBeenCalledTimes(1);
 	});
+
+	describe('drop (stopped from the activity list)', () => {
+		it('removes a queued backup so it is never prepared', async () => {
+			service.enqueue('backup-01');
+			service.enqueue('backup-02');
+			service.drop('backup-01');
+			expect(records.at(-1)).toMatchObject({
+				stage: 'dropped',
+				backupId: 'backup-01',
+				reason: 'stopped',
+				queued: 1,
+			});
+			await service.tick();
+			expect(prepare.mock.calls.map(([id]) => id)).toEqual(['backup-02']);
+			builds.get('backup-02')!.finish('ready');
+			await flush();
+			await service.tick();
+			expect(prepare).toHaveBeenCalledTimes(1);
+		});
+
+		it('ignores a backup that is neither queued nor running', async () => {
+			service.enqueue('backup-01');
+			service.drop('backup-02');
+			expect(stages()).toEqual(['queued:backup-01']);
+			await service.tick();
+			expect(prepare).toHaveBeenLastCalledWith('backup-01');
+		});
+
+		it('does not queue a stopped running build again', async () => {
+			service.enqueue('backup-01');
+			service.enqueue('backup-02');
+			await service.tick();
+			expect(prepare).toHaveBeenLastCalledWith('backup-01');
+			service.drop('backup-01');
+			expect(records.at(-1)).toMatchObject({
+				stage: 'dropped',
+				backupId: 'backup-01',
+				reason: 'stopped',
+			});
+			// The build is still running until its stop settles: nothing else starts yet.
+			await service.tick();
+			expect(prepare).toHaveBeenCalledTimes(1);
+			builds.get('backup-01')!.finish('cancelled');
+			await flush();
+			expect(stages()).not.toContain('requeued:backup-01');
+			await service.tick();
+			expect(prepare.mock.calls.map(([id]) => id)).toEqual(['backup-01', 'backup-02']);
+			builds.get('backup-02')!.finish('ready');
+			await flush();
+			await service.tick();
+			expect(prepare).toHaveBeenCalledTimes(2);
+		});
+
+		it('does not queue a stopped build again when a backup also preempts it', async () => {
+			service.enqueue('backup-01');
+			await service.tick();
+			service.drop('backup-01');
+			busy = true;
+			await service.tick();
+			expect(preempt).toHaveBeenCalledWith('key-backup-01');
+			await flush();
+			busy = false;
+			await service.tick();
+			expect(prepare).toHaveBeenCalledTimes(1);
+			expect(stages()).not.toContain('requeued:backup-01');
+		});
+
+		it('still queues a cancelled build again when it was not stopped', async () => {
+			service.enqueue('backup-01');
+			await service.tick();
+			// Dropping another backup leaves the running build alone.
+			service.drop('backup-02');
+			builds.get('backup-01')!.finish('cancelled');
+			await flush();
+			expect(records.at(-1)).toMatchObject({
+				stage: 'requeued',
+				backupId: 'backup-01',
+				reason: 'preempted',
+			});
+			await service.tick();
+			expect(prepare.mock.calls.map(([id]) => id)).toEqual(['backup-01', 'backup-01']);
+		});
+
+		it('reports the outcome of a stopped build that completed anyway', async () => {
+			service.enqueue('backup-01');
+			await service.tick();
+			service.drop('backup-01');
+			builds.get('backup-01')!.finish('ready');
+			await flush();
+			expect(stages().slice(-2)).toEqual(['dropped:backup-01', 'ready:backup-01']);
+		});
+
+		it('queues the same backup again later, and that build is requeued as usual', async () => {
+			service.enqueue('backup-01');
+			await service.tick();
+			service.drop('backup-01');
+			builds.get('backup-01')!.finish('cancelled');
+			await flush();
+			// A later backup or a restart reconciliation queues the snapshot again.
+			service.enqueue('backup-01');
+			expect(stages().at(-1)).toBe('queued:backup-01');
+			await service.tick();
+			expect(prepare).toHaveBeenCalledTimes(2);
+			// The new build carries no stop: a cancellation queues it again.
+			builds.get('backup-01')!.finish('cancelled');
+			await flush();
+			expect(stages().at(-1)).toBe('requeued:backup-01');
+		});
+	});
 });

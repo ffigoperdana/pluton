@@ -174,6 +174,48 @@ describe('managed replication durable source, destination and execution fences',
 		store.retry('job-01');
 		expect(store.hasRunningJob()).toBe(false);
 	});
+	it('lists source and destination storages only of a running transfer', () => {
+		expect(store.runningStorageIds()).toEqual([]);
+		store.enqueue(input());
+		// A pending job is not using its storages yet.
+		expect(store.runningStorageIds()).toEqual([]);
+		const token = 'a'.repeat(64);
+		store.claim('job-01', token);
+		expect(store.runningStorageIds()).toEqual(['storage-01', 'storage-02']);
+		store.finish('job-01', token, { status: 'failed', failureCode: 'retention-denied' });
+		expect(store.runningStorageIds()).toEqual([]);
+		store.retry('job-01');
+		expect(store.runningStorageIds()).toEqual([]);
+		// An interrupted transfer is uncertain, not running.
+		store.claim('job-01', token);
+		store.markInterrupted();
+		expect(store.getById('job-01')?.status).toBe('uncertain');
+		expect(store.runningStorageIds()).toEqual([]);
+	});
+	it('lists only running transfers for the activity list, within the limit', () => {
+		expect(store.listRunning()).toEqual([]);
+		store.enqueue(input());
+		expect(store.listRunning()).toEqual([]);
+		const token = 'a'.repeat(64);
+		store.claim('job-01', token);
+		const running = store.listRunning();
+		expect(running).toHaveLength(1);
+		expect(running[0]).toMatchObject({
+			id: 'job-01',
+			backupId: 'backup-01',
+			planId: 'plan-01',
+			status: 'running',
+			destinationStorageId: 'storage-02',
+		});
+		expect(running[0]).toEqual(store.getById('job-01'));
+		expect(store.listRunning(0)).toEqual([]);
+		store.finish('job-01', token, { status: 'failed', failureCode: 'retention-denied' });
+		expect(store.listRunning()).toEqual([]);
+		store.retry('job-01');
+		store.claim('job-01', token);
+		store.markInterrupted();
+		expect(store.listRunning()).toEqual([]);
+	});
 	it('completed receipt is owner-bound, full-snapshot verified, and never changes primary success', () => {
 		store.enqueue(input());
 		const token = 'a'.repeat(64);

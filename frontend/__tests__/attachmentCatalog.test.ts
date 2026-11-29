@@ -100,6 +100,22 @@ test('builds the catalog URL with only the filters in use', () => {
    });
 });
 
+test('accepts a catalog held for a backup on the same storage server, and asks to run now only when set', () => {
+   const progress = { phase: 'backup-priority', dumpBytes: 0, dumpTotal: 0, attachments: 0, matched: 0, elapsedMs: 0 };
+   const held = { status: 'indexing', retryAfterMs: 5000, pairing, progress };
+   assert.deepEqual(parseAttachmentCatalogPage({ result: held }, query), held);
+   const paused = { ...held, progress: { ...progress, dumpBytes: 10, dumpTotal: 100, elapsedMs: 42_000 } };
+   assert.deepEqual(parseAttachmentCatalogPage({ result: paused }, query), paused);
+   for (const phase of ['backup', 'priority', 'Backup-Priority', 'held', undefined])
+      assert.throws(() => parseAttachmentCatalogPage({ result: { ...held, progress: { ...progress, phase } } }, query), AttachmentCatalogError);
+
+   const url = (value: AttachmentCatalogQuery) => new URL(attachmentCatalogUrl('https://example.internal/api', 'backup-01', value)).searchParams;
+   assert.equal(url({ ...query, runNow: true }).get('runNow'), 'true');
+   assert.equal(url({ ...query, runNow: true, retry: true }).get('retry'), 'true');
+   assert.equal(url(query).has('runNow'), false);
+   assert.equal(url({ ...query, runNow: false }).has('runNow'), false);
+});
+
 test('surfaces the server message and status of a failed catalog request', async () => {
    const old = globalThis.fetch;
    globalThis.fetch = async () =>
@@ -166,6 +182,15 @@ test('labels attachment types and catalog progress', () => {
    assert.match(catalogProgressText({ ...progress, phase: 'database-dump' }, bytes), /10 B of at most 100 B/);
    assert.match(catalogProgressText({ ...progress, phase: 'matching' }, bytes), /1 of 3/);
    assert.match(catalogProgressText({ ...progress, phase: 'waiting' }, bytes), /Waiting/);
+   // Backups come first: waiting before the list starts, or paused after it began.
+   assert.equal(
+      catalogProgressText({ ...progress, phase: 'backup-priority' }, bytes),
+      'Waiting for a backup or replication on the same storage server to finish…',
+   );
+   assert.equal(
+      catalogProgressText({ ...progress, phase: 'backup-priority', elapsedMs: 42_000 }, bytes),
+      'Paused while a backup or replication uses the same storage server. The list starts again once it ends.',
+   );
 });
 
 test('offers only other Managed Agent plans that dump a PostgreSQL database', () => {

@@ -127,6 +127,31 @@ The plan's primary repository is read, as for Browse.
    workspace is emptied before the next batch, and inline object data is never
    kept. Phases `waiting`, `metadata-restore` and `parsing` are reported with
    counts, along with `batch` of `batches`.
+
+   A ready catalog answers pages of one folder level. Without a search, every
+   folder of the level comes first, in key order and with its number of keys,
+   then the objects of the level: one list that `offset` pages through, like
+   an S3 listing with a delimiter. `folderTotal` is the number of folders and
+   `total` the number of objects. Sorting by size or time orders the objects
+   only. The folder count is computed once per level and version filter and
+   kept with the catalog, which never changes. A search lists the matching
+   objects of the whole subtree, without folders.
+
+   **Cancel** (`POST /api/backups/:id/minio/objects/cancel?dataDir=…&bucket=…`)
+   stops the list being built for that bucket. The Restic restore it runs is
+   stopped, its workspace is deleted, and the list stays failed (`409`, "The
+   MinIO object list was cancelled.") until it is retried, so a later poll
+   never restarts it. A list still waiting for another build holds nothing on
+   the server; Browse stops polling it. The answer is `{ cancelled: false }`
+   when nothing was being built for that bucket.
+
+   **Backups come first** ([BACKUP_PRIORITY.md](BACKUP_PRIORITY.md)). While a
+   backup or replication transfer uses the storage server of the snapshot, a
+   new list is not started (phase `backup-priority`), and a list being built is
+   paused: its restore is stopped, the rows of finished batches are kept, and it
+   continues with the stopped batch once nothing holds it. `runNow=true` starts
+   or keeps a list regardless. The list being built is also shown, and can be
+   stopped, through `GET /api/activity`.
 3. **Download** (`GET|HEAD /api/backups/:id/minio/objects/:objectId/download`).
    `HEAD` answers from the catalog. `GET` reads that object's `xl.meta` again
    (exact `restic dump`), requires the version to be unchanged from the catalog,
@@ -164,7 +189,7 @@ without adding protection.
 | One `xl.meta` | 64 MiB |
 | Catalogs kept | 3, least recently used evicted; 12 h idle; removed on restart |
 | Concurrent catalog builds / object downloads | 1 / 2 |
-| Page size | 100 by default, at most 500; folders at most 1,000 per level |
+| Page size | 100 by default, at most 500, folders and objects together; every folder of a level is listed |
 
 The snapshot index bound (2,000,000 entries) applies first: a bucket with
 about 500,000 objects in part files fills it. With keys of about 50
@@ -209,15 +234,21 @@ uploaded file, used as the oracle for downloads. Docker Hub no longer serves
   batch size, progress per batch, free disk for one batch instead of the whole
   bucket, prefix includes for a wide folder and a whole restore when a name
   starts with a glob character, an incomplete later batch, cancellation
-  between batches.
+  between batches. Folders paged before objects at every page size and sort,
+  and a cancellation during a restore that stops the session, leaves nothing
+  on disk and lists again only on retry.
 - `backend/__tests__/utils/minioObjects/metadataBatches.test.ts`: plans over a
   real index, checked against a Restic-style include matcher. Every `xl.meta`
   is selected by exactly one include, each unit lists exactly what its include
   selects, and the limits hold. Cases cover nested folders, wide folders,
   names that are prefixes of others, a leading dot, names outside ASCII, glob
   characters and cancellation.
-- `backend/__tests__/routes/backups.test.ts`, the new case in
-  `RemoteRepositoryRecoveryService.test.ts` and `frontend/__tests__/minioObjects.test.ts`.
+- `backend/__tests__/routes/backups.test.ts`, `BackupController.test.ts`, the
+  new case in `RemoteRepositoryRecoveryService.test.ts` and
+  `frontend/__tests__/minioObjects.test.ts`.
+- `frontend/__tests__/minioObjectsView.test.ts` renders the actual view: Cancel
+  asks first, sends one `POST`, stops polling and lists again only on request;
+  **Next** pages from the folders on.
 
 Not covered by an automated test: a real Restic repository read through the
 SFTP/S3 session and the UI in a browser.

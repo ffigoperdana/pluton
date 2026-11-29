@@ -29,7 +29,8 @@ export type MinioDataDirectory = {
    bucketsTruncated: boolean;
 };
 export type MinioDataDirectories =
-   | { status: 'indexing'; retryAfterMs: number; entries: number; elapsedMs: number }
+   /** `held`: the snapshot index waits for a backup on the same storage server (Run now starts it). */
+   | { status: 'indexing'; retryAfterMs: number; entries: number; elapsedMs: number; held?: true }
    | { status: 'ready'; dataDirs: MinioDataDirectory[] };
 
 export type MinioObjectQuery = {
@@ -43,6 +44,8 @@ export type MinioObjectQuery = {
    offset: number;
    limit: number;
    retry?: boolean;
+   /** Starts or keeps the list while a backup uses its storage server. */
+   runNow?: boolean;
 };
 
 export type MinioObjectItem = {
@@ -64,7 +67,8 @@ export type MinioObjectItem = {
 };
 
 export type MinioProgress = {
-   phase: 'snapshot-index' | 'waiting' | 'metadata-restore' | 'parsing';
+   /** `backup-priority`: waiting for, or paused by, a backup on the same storage server. */
+   phase: 'snapshot-index' | 'waiting' | 'backup-priority' | 'metadata-restore' | 'parsing';
    metadataFiles: number;
    metadataBytes: number;
    parsed: number;
@@ -83,8 +87,11 @@ export type MinioObjectPage =
         bucket: string;
         prefix: string;
         counts: { objects: number; deleted: number; unsupported: number; versions: number; bytes: number };
+        /** Folders of this page. Without a search, a level lists its folders first, then its objects. */
         folders: { prefix: string; objects: number }[];
-        foldersTruncated: boolean;
+        /** Folders at this level; 0 for a search. `offset` runs over folders, then objects. */
+        folderTotal: number;
+        /** Objects (or versions) matching, without the folders. */
         total: number;
         offset: number;
         limit: number;
@@ -140,7 +147,13 @@ function validDataDirectory(entry: unknown): entry is MinioDataDirectory {
 /** Validates an untrusted data-folder response; anything unexpected is refused, not shown. */
 export function parseMinioDataDirectories(data: unknown): MinioDataDirectories {
    const result = record(record(data)?.result);
-   if (result?.status === 'indexing' && retryAfter(result.retryAfterMs) && count(result.entries) && count(result.elapsedMs))
+   if (
+      result?.status === 'indexing' &&
+      retryAfter(result.retryAfterMs) &&
+      count(result.entries) &&
+      count(result.elapsedMs) &&
+      (result.held === undefined || result.held === true)
+   )
       return result as MinioDataDirectories;
    if (result?.status === 'ready' && list(result.dataDirs, 8, validDataDirectory)) return result as MinioDataDirectories;
    throw new MinioObjectError('The MinIO data folders could not be verified. Retry shortly.', 0);
@@ -168,7 +181,7 @@ function validItem(entry: unknown): entry is MinioObjectItem {
    );
 }
 
-const PHASES = ['snapshot-index', 'waiting', 'metadata-restore', 'parsing'];
+const PHASES = ['snapshot-index', 'waiting', 'backup-priority', 'metadata-restore', 'parsing'];
 
 /** Validates an untrusted object page against the request it answers. */
 export function parseMinioObjectPage(data: unknown, query: MinioObjectQuery): MinioObjectPage {
@@ -200,13 +213,15 @@ export function parseMinioObjectPage(data: unknown, query: MinioObjectQuery): Mi
       page.bucket === query.bucket &&
       page.prefix === prefix &&
       ['objects', 'deleted', 'unsupported', 'versions', 'bytes'].every((key) => count(counts?.[key])) &&
-      list(page.folders, 1000, folder) &&
-      typeof page.foldersTruncated === 'boolean' &&
+      list(page.folders, query.limit, folder) &&
+      count(page.folderTotal) &&
+      (!query.search || (page.folderTotal === 0 && (page.folders as unknown[]).length === 0)) &&
       count(page.total) &&
       page.offset === query.offset &&
       page.limit === query.limit &&
       (page.nextOffset === null || (count(page.nextOffset) && (page.nextOffset as number) > query.offset)) &&
-      list(page.items, query.limit, (item) => validItem(item) && item.key.startsWith(prefix))
+      list(page.items, query.limit, (item) => validItem(item) && item.key.startsWith(prefix)) &&
+      (page.folders as unknown[]).length + (page.items as unknown[]).length <= query.limit
    )
       return page as MinioObjectPage;
    throw new MinioObjectError('The MinIO object list could not be verified. Retry shortly.', 0);
@@ -214,8 +229,12 @@ export function parseMinioObjectPage(data: unknown, query: MinioObjectQuery): Mi
 
 const sourceParams = (query: Pick<MinioObjectQuery, 'dataDir' | 'bucket'>) => new URLSearchParams({ dataDir: query.dataDir, bucket: query.bucket });
 
-export function minioDataDirectoriesUrl(api: string, backupId: string, retry = false) {
-   return `${api}/backups/${encodeURIComponent(backupId)}/minio${retry ? '?retry=true' : ''}`;
+export function minioDataDirectoriesUrl(api: string, backupId: string, retry = false, runNow = false) {
+   const params = new URLSearchParams();
+   if (retry) params.set('retry', 'true');
+   if (runNow) params.set('runNow', 'true');
+   const search = params.toString();
+   return `${api}/backups/${encodeURIComponent(backupId)}/minio${search ? `?${search}` : ''}`;
 }
 
 export function minioObjectsUrl(api: string, backupId: string, query: MinioObjectQuery) {
@@ -228,6 +247,7 @@ export function minioObjectsUrl(api: string, backupId: string, query: MinioObjec
    if (query.sort) params.set('sort', query.sort);
    if (query.order) params.set('order', query.order);
    if (query.retry) params.set('retry', 'true');
+   if (query.runNow) params.set('runNow', 'true');
    return `${api}/backups/${encodeURIComponent(backupId)}/minio/objects?${params}`;
 }
 
@@ -240,8 +260,12 @@ export function minioObjectDownloadUrl(
    return `${api}/backups/${encodeURIComponent(backupId)}/minio/objects/${item.id}/download?${sourceParams(query)}`;
 }
 
-async function request<T>(url: string, parse: (data: unknown) => T, fallback: string, signal?: AbortSignal): Promise<T> {
-   const response = await fetch(url, { credentials: 'include', cache: 'no-store', signal });
+export function minioObjectsCancelUrl(api: string, backupId: string, query: Pick<MinioObjectQuery, 'dataDir' | 'bucket'>) {
+   return `${api}/backups/${encodeURIComponent(backupId)}/minio/objects/cancel?${sourceParams(query)}`;
+}
+
+async function request<T>(url: string, parse: (data: unknown) => T, fallback: string, signal?: AbortSignal, method = 'GET'): Promise<T> {
+   const response = await fetch(url, { method, credentials: 'include', cache: 'no-store', signal });
    const data: unknown = await response.json().catch(() => undefined);
    if (!response.ok) {
       const error = record(data)?.error;
@@ -251,8 +275,13 @@ async function request<T>(url: string, parse: (data: unknown) => T, fallback: st
    return parse(data);
 }
 
-export function fetchMinioDataDirectories(api: string, backupId: string, retry = false, signal?: AbortSignal) {
-   return request(minioDataDirectoriesUrl(api, backupId, retry), parseMinioDataDirectories, 'The MinIO data folders are unavailable.', signal);
+export function fetchMinioDataDirectories(api: string, backupId: string, retry = false, signal?: AbortSignal, runNow = false) {
+   return request(
+      minioDataDirectoriesUrl(api, backupId, retry, runNow),
+      parseMinioDataDirectories,
+      'The MinIO data folders are unavailable.',
+      signal,
+   );
 }
 
 export function fetchMinioObjects(api: string, backupId: string, query: MinioObjectQuery, signal?: AbortSignal) {
@@ -261,6 +290,21 @@ export function fetchMinioObjects(api: string, backupId: string, query: MinioObj
       (data) => parseMinioObjectPage(data, query),
       'The MinIO object list is unavailable.',
       signal,
+   );
+}
+
+/** Stops the bucket list being built; `cancelled` is false when nothing was running. */
+export function cancelMinioObjects(api: string, backupId: string, query: Pick<MinioObjectQuery, 'dataDir' | 'bucket'>) {
+   return request(
+      minioObjectsCancelUrl(api, backupId, query),
+      (data) => {
+         const result = record(record(data)?.result);
+         if (typeof result?.cancelled !== 'boolean') throw new MinioObjectError('The cancellation could not be verified.', 0);
+         return { cancelled: result.cancelled };
+      },
+      'The MinIO object list could not be cancelled.',
+      undefined,
+      'POST',
    );
 }
 

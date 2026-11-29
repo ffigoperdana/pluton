@@ -19,6 +19,7 @@ import {
 } from '../utils/attachmentCatalog/odooAttachments';
 import { catalogDatabase, planSourceRoot } from '../utils/attachmentCatalog/config';
 import { BRAND_NAME } from '../utils/brand';
+import type { BackupPriority, BackupPriorityParticipant } from './BackupPriorityGuard';
 
 export const ATTACHMENT_CATALOG_LIMITS = Object.freeze({
 	maxAttachments: 2_000_000,
@@ -44,6 +45,22 @@ export type AttachmentCatalogQuery = {
 	offset?: number;
 	limit?: number;
 	retry?: boolean;
+	/** Starts or keeps the catalog while a backup uses its storage server (docs/BACKUP_PRIORITY.md). */
+	runNow?: boolean;
+};
+
+/** The catalog being built, as the activity list shows it (docs/BACKUP_PRIORITY.md). */
+export type AttachmentCatalogActivity = {
+	id: string;
+	backupId: string;
+	databaseBackupId: string;
+	state: 'running' | 'paused';
+	phase: Phase;
+	dumpBytes: number;
+	dumpTotal: number;
+	attachments: number;
+	startedAt: number;
+	runNow: boolean;
 };
 
 export type AttachmentCatalogPairing = {
@@ -64,10 +81,20 @@ type Counts = {
 	invalid: number;
 };
 
-type Phase = 'waiting' | 'database-dump' | 'filestore-index' | 'matching';
+type Phase = 'waiting' | 'backup-priority' | 'database-dump' | 'filestore-index' | 'matching';
 
 type Entry = {
 	key: string;
+	/** Opaque ID for the activity list. */
+	id: string;
+	backupId: string;
+	databaseBackupId: string;
+	/** "Run now": a backup no longer pauses this catalog. */
+	runNow: boolean;
+	/** The build attempt running now; aborting it pauses the catalog. */
+	attempt?: AbortController;
+	/** Set while a backup holds the catalog; `resume` builds it again from the start. */
+	paused?: { since: number; resume: () => void };
 	status: 'building' | 'ready' | 'failed';
 	phase: Phase;
 	dumpBytes: number;
@@ -83,6 +110,8 @@ type Entry = {
 	error?: AppError;
 	controller: AbortController;
 };
+
+const CANCELLED = 'The attachment catalog was cancelled.';
 
 type Pairing = AttachmentCatalogPairing & {
 	key: string;
@@ -137,10 +166,11 @@ const parseFailure: Record<PgCopyParseError['reason'], string> = {
  * verified snapshot item stream and checks presence against the verified
  * filestore index. Nothing in either repository is written.
  */
-export class AttachmentCatalogService {
+export class AttachmentCatalogService implements BackupPriorityParticipant {
 	private readonly entries = new Map<string, Entry>();
 	private building?: string;
 	private initialized?: Promise<void>;
+	private priority?: BackupPriority;
 
 	constructor(
 		private readonly plans: { getById(id: string): Promise<Plan | null> },
@@ -152,6 +182,61 @@ export class AttachmentCatalogService {
 		private readonly root = path.join(appPaths.getDataDir(), 'attachment-catalogs'),
 		private readonly limits = ATTACHMENT_CATALOG_LIMITS
 	) {}
+
+	/** Backups come first: catalogs wait and pause for them (docs/BACKUP_PRIORITY.md). */
+	setPriority(priority: BackupPriority) {
+		this.priority = priority;
+	}
+
+	/**
+	 * Pauses the catalog being built while a backup or replication transfer uses the
+	 * storage server of its filestore or database backup, and builds it again from
+	 * the start once none does: the dump is read as one stream.
+	 */
+	async enforce(priority: BackupPriority) {
+		const entry = this.building ? this.entries.get(this.building) : undefined;
+		if (entry?.status !== 'building' || entry.runNow) return;
+		const held = await priority.held(entry.backupId, entry.databaseBackupId);
+		if (held && entry.attempt && !entry.attempt.signal.aborted) {
+			entry.attempt.abort();
+			planLogger('attachment-catalog').info(
+				{ phase: entry.phase },
+				'Attachment catalog build paused for a backup.'
+			);
+		} else if (!held) entry.paused?.resume();
+	}
+
+	/** The catalog being built, for the activity list. */
+	activity(): AttachmentCatalogActivity[] {
+		const entry = this.building ? this.entries.get(this.building) : undefined;
+		if (entry?.status !== 'building') return [];
+		return [
+			{
+				id: entry.id,
+				backupId: entry.backupId,
+				databaseBackupId: entry.databaseBackupId,
+				state: entry.paused ? 'paused' : 'running',
+				phase: entry.phase,
+				dumpBytes: entry.dumpBytes,
+				dumpTotal: entry.dumpTotal,
+				attachments: entry.attachments,
+				startedAt: entry.started,
+				runNow: entry.runNow,
+			},
+		];
+	}
+
+	/** Stops (`stop`) or keeps running despite backups (`run-now`) the catalog with this activity ID. */
+	act(id: string, action: 'stop' | 'run-now') {
+		const entry = this.building ? this.entries.get(this.building) : undefined;
+		if (entry?.status !== 'building' || entry.id !== id) return false;
+		if (action === 'stop') entry.controller.abort();
+		else {
+			entry.runNow = true;
+			entry.paused?.resume();
+		}
+		return true;
+	}
 
 	/** Whether the plan of a backup has an attachment catalog configured. */
 	async configured(backup: Pick<Backup, 'planId'>): Promise<boolean> {
@@ -169,7 +254,30 @@ export class AttachmentCatalogService {
 			await this.discard(entry);
 			entry = undefined;
 		}
-		if (!entry) entry = await this.start(pairing);
+		if (!entry) {
+			// Not started while a backup uses a storage server it reads; a later poll starts it.
+			if (
+				!query.runNow &&
+				(await this.priority?.held(pairing.filestoreBackupId, pairing.databaseBackupId))
+			)
+				return {
+					status: 'indexing' as const,
+					retryAfterMs: 5000,
+					pairing: summary,
+					progress: {
+						phase: 'backup-priority' as Phase,
+						dumpBytes: 0,
+						dumpTotal: pairing.dumpBytes,
+						attachments: 0,
+						matched: 0,
+						elapsedMs: 0,
+					},
+				};
+			entry = await this.start(pairing, !!query.runNow);
+		} else if (query.runNow && entry.status === 'building') {
+			entry.runNow = true;
+			entry.paused?.resume();
+		}
 		if (entry.status === 'failed') throw entry.error!;
 		if (entry.status === 'building' || !entry.db) {
 			return {
@@ -318,9 +426,13 @@ export class AttachmentCatalogService {
 		return this.initialized;
 	}
 
-	private async start(pairing: Pairing): Promise<Entry> {
+	private async start(pairing: Pairing, runNow = false): Promise<Entry> {
 		const entry: Entry = {
 			key: pairing.key,
+			id: crypto.randomUUID(),
+			backupId: pairing.filestoreBackupId,
+			databaseBackupId: pairing.databaseBackupId,
+			runNow,
 			status: 'building',
 			phase: 'waiting',
 			dumpBytes: 0,
@@ -337,10 +449,12 @@ export class AttachmentCatalogService {
 		}
 		this.entries.set(entry.key, entry);
 		this.building = entry.key;
-		void this.build(entry, pairing)
+		void this.run(entry, pairing)
 			.catch(error => {
 				entry.status = 'failed';
-				entry.error = this.safeError(error);
+				entry.error = entry.controller.signal.aborted
+					? new AppError(409, CANCELLED)
+					: this.safeError(error);
 				entry.db?.close();
 				entry.db = undefined;
 				if (entry.directory) void fs.rm(entry.directory, { recursive: true, force: true });
@@ -366,7 +480,46 @@ export class AttachmentCatalogService {
 		return new AppError(503, 'The attachment catalog is unavailable. Retry.');
 	}
 
-	private async build(entry: Entry, pairing: Pairing) {
+	/** Builds the catalog; a pause for a backup discards the attempt and builds it again after. */
+	private async run(entry: Entry, pairing: Pairing) {
+		for (;;) {
+			const attempt = new AbortController();
+			entry.attempt = attempt;
+			try {
+				await this.build(entry, pairing, AbortSignal.any([entry.controller.signal, attempt.signal]));
+				return;
+			} catch (error) {
+				if (entry.controller.signal.aborted || !attempt.signal.aborted) throw error;
+				entry.db?.close();
+				entry.db = undefined;
+				if (entry.directory) await fs.rm(entry.directory, { recursive: true, force: true });
+				entry.directory = undefined;
+				entry.dumpBytes = 0;
+				entry.attachments = 0;
+				entry.matched = 0;
+				entry.phase = 'backup-priority';
+				await new Promise<void>((resolve, reject) => {
+					const signal = entry.controller.signal;
+					const abort = () => reject(new AppError(409, CANCELLED));
+					signal.addEventListener('abort', abort, { once: true });
+					entry.paused = {
+						since: Date.now(),
+						resume: () => {
+							signal.removeEventListener('abort', abort);
+							entry.paused = undefined;
+							resolve();
+						},
+					};
+					if (signal.aborted) abort();
+				});
+				planLogger('attachment-catalog').info({}, 'Attachment catalog build resumed.');
+			} finally {
+				entry.attempt = undefined;
+			}
+		}
+	}
+
+	private async build(entry: Entry, pairing: Pairing, signal: AbortSignal) {
 		await this.initialize();
 		await this.makeRoom(entry.key);
 		const disk = await fs.statfs(this.root);
@@ -416,7 +569,7 @@ export class AttachmentCatalogService {
 		entry.phase = 'database-dump';
 		const dump = new AbortController();
 		const stop = () => dump.abort();
-		entry.controller.signal.addEventListener('abort', stop, { once: true });
+		signal.addEventListener('abort', stop, { once: true });
 		let failure: unknown;
 		const sink = new Writable({
 			write(chunk: Buffer, _encoding, done) {
@@ -445,10 +598,10 @@ export class AttachmentCatalogService {
 			// Stopping the stream after the table is the expected end of a successful read.
 			if (!reader.done && !failure) throw error;
 		} finally {
-			entry.controller.signal.removeEventListener('abort', stop);
+			signal.removeEventListener('abort', stop);
 		}
 		if (failure) throw failure;
-		if (entry.controller.signal.aborted) throw new AppError(409, 'The attachment catalog was cancelled.');
+		if (signal.aborted) throw new AppError(409, CANCELLED);
 		reader.end();
 		db.exec(`COMMIT;
 			CREATE INDEX byName ON attachments(name COLLATE NOCASE, id);
@@ -467,7 +620,7 @@ export class AttachmentCatalogService {
 				}[];
 				db.exec('BEGIN');
 				for (let i = 0; i < rows.length; i++) {
-					if (entry.controller.signal.aborted) throw new AppError(409, 'The attachment catalog was cancelled.');
+					if (signal.aborted) throw new AppError(409, CANCELLED);
 					const item = index.get(`${pairing.filestoreRoot}/${rows[i].stored}`);
 					const present = item?.type === 'file';
 					update.run(present ? 1 : 0, present ? item!.size : null, rows[i].id);
@@ -477,7 +630,7 @@ export class AttachmentCatalogService {
 				}
 				db.exec('COMMIT');
 			},
-			entry.controller.signal
+			signal
 		);
 		counts.attachments = Math.min(counts.attachments, this.limits.maxAttachments);
 		counts.missing = counts.attachments - counts.present;

@@ -62,6 +62,7 @@ describe('Backup Routes', () => {
 			downloadAttachment: jest.fn(),
 			minioDataDirectories: jest.fn(),
 			minioObjectPage: jest.fn(),
+			cancelMinioObjects: jest.fn(),
 			downloadMinioObject: jest.fn(),
 			getBackupProgress: jest.fn(),
 			cancelBackup: jest.fn(),
@@ -257,7 +258,12 @@ describe('Backup Routes', () => {
 			const ready = await request(app).get('/api/backups/backup-01/minio?retry=true');
 			expect(ready.status).toBe(200);
 			expect(ready.headers['cache-control']).toBe('private, no-store');
-			expect(mockBackupService.minioDataDirectories).toHaveBeenLastCalledWith('backup-01', true, expect.any(AbortSignal));
+			expect(mockBackupService.minioDataDirectories).toHaveBeenLastCalledWith('backup-01', true, expect.any(AbortSignal), undefined);
+			// Run now (docs/BACKUP_PRIORITY.md) starts the snapshot index while a backup runs.
+			mockBackupService.minioDataDirectories.mockResolvedValueOnce({ status: 'ready', dataDirs: [] } as any);
+			expect((await request(app).get('/api/backups/backup-01/minio?runNow=true')).status).toBe(200);
+			expect(mockBackupService.minioDataDirectories).toHaveBeenLastCalledWith('backup-01', false, expect.any(AbortSignal), true);
+			expect((await request(app).get('/api/backups/backup-01/minio?runNow=yes')).status).toBe(400);
 			expect((await request(app).get('/api/backups/backup-01/minio?path=%2F')).status).toBe(400);
 		});
 		it('passes a validated object query', async () => {
@@ -277,6 +283,20 @@ describe('Backup Routes', () => {
 				offset: 100,
 				limit: 50,
 			});
+		});
+		it('cancels a bucket list only by POST, for an authenticated user', async () => {
+			mockBackupService.cancelMinioObjects.mockResolvedValue({ cancelled: true });
+			const cancelled = await request(app).post(`/api/backups/backup-01/minio/objects/cancel?${source}`);
+			expect(cancelled.status).toBe(200);
+			expect(cancelled.body).toEqual({ success: true, result: { cancelled: true } });
+			expect(mockBackupService.cancelMinioObjects).toHaveBeenCalledWith('backup-01', {
+				dataDir: '/srv/example-app/minio',
+				bucket: 'example-bucket',
+			});
+			expect((await request(app).get(`/api/backups/backup-01/minio/objects/cancel?${source}`)).status).not.toBe(200);
+			setupAuthMock(false);
+			expect((await request(app).post(`/api/backups/backup-01/minio/objects/cancel?${source}`)).status).toBe(401);
+			expect(mockBackupService.cancelMinioObjects).toHaveBeenCalledTimes(1);
 		});
 		it.each([
 			'bucket=example-bucket',

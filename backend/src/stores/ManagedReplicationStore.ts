@@ -93,6 +93,24 @@ export class ManagedReplicationStore {
 			.prepare("SELECT 1 FROM managed_replication_jobs WHERE status='running' LIMIT 1")
 			.get();
 	}
+	/** Source and destination storages of the running transfers (docs/BACKUP_PRIORITY.md). */
+	runningStorageIds(): string[] {
+		const rows = this.sqlite
+			.prepare(
+				"SELECT source_storage_id AS source, destination_storage_id AS destination FROM managed_replication_jobs WHERE status='running' LIMIT 256"
+			)
+			.all() as { source: string; destination: string }[];
+		return rows.flatMap(row => [row.source, row.destination]);
+	}
+	/** The running transfers, newest first, for the activity list. */
+	listRunning(limit = 50): ManagedReplicationJob[] {
+		return this.sqlite
+			.prepare(
+				"SELECT * FROM managed_replication_jobs WHERE status='running' ORDER BY updated_at DESC, id LIMIT ?"
+			)
+			.all(limit)
+			.map(row => decode<ManagedReplicationJob>(row)!);
+	}
 	getById(id: string) {
 		return decode<ManagedReplicationJob>(
 			this.sqlite.prepare('SELECT * FROM managed_replication_jobs WHERE id=?').get(id)

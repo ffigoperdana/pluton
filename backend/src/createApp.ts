@@ -37,6 +37,9 @@ import { UserController } from './controllers/UserController';
 import { SettingsController } from './controllers/SettingsController';
 import { SetupController } from './controllers/SetupController';
 import { createBackupRouter } from './routes/backups';
+import { createActivityRouter } from './routes/activity';
+import { BackupPriorityGuard } from './services/BackupPriorityGuard';
+import { ServerActivityService } from './services/ServerActivityService';
 import { BackupController } from './controllers/BackupController';
 import { createLegacyRepositoryRouter } from './routes/legacyRepositories';
 import { LegacyRepositoryController } from './controllers/LegacyRepositoryController';
@@ -393,6 +396,36 @@ export async function createApp(): Promise<{ app: Express; shutdown: () => Promi
 	);
 	// docs/MINIO_OBJECT_BROWSE.md: read-only object listing and verified downloads.
 	const minioObjectService = new MinioObjectService(remoteRecoveryService);
+	const attachmentCatalogService = new AttachmentCatalogService(
+		planStore,
+		backupStore,
+		remoteRecoveryService
+	);
+	// docs/BACKUP_PRIORITY.md: long reads wait and pause while a backup or a replication
+	// transfer uses their storage server; restores, downloads and exports never wait.
+	const backupPriority = new BackupPriorityGuard({
+		busyStorages: async since => [
+			...(await backupStore.activeStorageIds(since)),
+			...managedReplicationStore.runningStorageIds(),
+		],
+		storageOf: async backupId => (await backupStore.getById(backupId))?.storageId || undefined,
+		storage: storageId => storageStore.getById(storageId),
+	});
+	for (const participant of [minioObjectService, attachmentCatalogService, remoteRecoveryService]) {
+		participant.setPriority(backupPriority);
+		backupPriority.add(participant);
+	}
+	backupPriority.start();
+	const serverActivityService = new ServerActivityService({
+		minio: minioObjectService,
+		attachments: attachmentCatalogService,
+		recovery: remoteRecoveryService,
+		prepared: preparedSnapshotIndexService,
+		replication: managedReplicationStore,
+		backups: backupStore,
+		plans: planStore,
+		storages: storageStore,
+	});
 	const backupService = new BackupService(
 		localBackupAgent,
 		localPlanAgent,
@@ -404,7 +437,7 @@ export async function createApp(): Promise<{ app: Express; shutdown: () => Promi
 		remoteRecoveryService,
 		managedReplicationService,
 		recoveryTestStore,
-		new AttachmentCatalogService(planStore, backupStore, remoteRecoveryService),
+		attachmentCatalogService,
 		minioObjectService
 	);
 	// docs/AGENT_HOST_RESTORE.md: the Agent restores on its own host; nothing passes through here.
@@ -601,6 +634,7 @@ export async function createApp(): Promise<{ app: Express; shutdown: () => Promi
 	app.use('/api/user', createUserRouter(userController, authLimiter));
 	app.use('/api/plans', createPlanRouter(planController));
 	app.use('/api/backups', createBackupRouter(backupController));
+	app.use('/api/activity', createActivityRouter(serverActivityService));
 	app.use(
 		'/api/backups',
 		createManagedExportRouter(new ManagedExportController(managedExportService))
@@ -728,6 +762,7 @@ export async function createApp(): Promise<{ app: Express; shutdown: () => Promi
 			clearInterval(preparedIndexTick);
 			clearTimeout(preparedIndexReconcile);
 			preparedSnapshotIndexService.close();
+			backupPriority.close();
 			await primaryPromotionService.shutdown();
 			await backupFailoverService.shutdown();
 			await managedReplicationService.shutdown();

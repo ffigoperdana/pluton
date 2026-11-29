@@ -84,11 +84,15 @@ class FixtureSnapshots implements MinioSnapshotReader {
 		this.leases++;
 		return this.cache.use(this.key, this.populate, consume);
 	}
+	/** The signal of the latest session; aborting it stops a real Restic restore. */
+	signal?: AbortSignal;
 	async withSnapshotFiles<T>(
 		_backupId: string,
-		consume: (files: ManagedSnapshotFiles) => Promise<T>
+		consume: (files: ManagedSnapshotFiles) => Promise<T>,
+		signal?: AbortSignal
 	) {
 		this.sessions++;
+		this.signal = signal;
 		return this.cache.use(
 			ManagedSnapshotIndexCache.key({ snapshot: SNAPSHOT, entries: this.entries.size }),
 			async append => {
@@ -351,6 +355,7 @@ describe('MinioObjectService', () => {
 			bucket('example-bucket', { search: '.', limit: 4, offset: 4, sort: 'key' })
 		);
 		expect(paged).toMatchObject({ total: 10, offset: 4, limit: 4, nextOffset: 8 });
+		expect(paged.folderTotal).toBe(0);
 
 		// Inline data never stays on disk: only the catalog database remains.
 		const catalogs = path.join(root, 'catalogs');
@@ -449,6 +454,90 @@ describe('MinioObjectService', () => {
 		await expect(download(bucket('versioned-bucket'), marker.id)).rejects.toMatchObject({
 			statusCode: 409,
 		});
+	});
+
+	it('pages through every folder of a level first, then its objects', async () => {
+		const page = (extra: Partial<MinioObjectQuery>) =>
+			ready(bucket('example-bucket', { limit: 3, ...extra }));
+		const listed = (value: Awaited<ReturnType<typeof page>>) => [
+			...value.folders.map(folder => folder.prefix),
+			...value.items.map(item => item.key),
+		];
+		const first = await page({ offset: 0 });
+		expect(first).toMatchObject({ folderTotal: 8, total: 2, offset: 0, nextOffset: 3 });
+		expect(listed(first)).toEqual(['data/', 'docs/', 'dokumen/']);
+		// A page holding the last folders continues with the first objects.
+		const boundary = await page({ offset: 6 });
+		expect(listed(boundary)).toEqual(['secret/', 'uploads/', 'empty.txt']);
+		expect(boundary.nextOffset).toBe(9);
+		const last = await page({ offset: 9 });
+		expect(listed(last)).toEqual(['hello.txt']);
+		expect(last.nextOffset).toBeNull();
+		expect((await page({ offset: 10 })).nextOffset).toBeNull();
+
+		// Every entry once, whichever page size.
+		const walked: string[] = [];
+		for (let offset: number | null = 0; offset !== null; ) {
+			const value: Awaited<ReturnType<typeof page>> = await page({ offset, limit: 4 });
+			walked.push(...listed(value));
+			offset = value.nextOffset;
+		}
+		expect(walked).toEqual([...listed(await page({ limit: 100 }))]);
+		expect(walked).toHaveLength(10);
+
+		// Folders follow the key order; sorting by size orders the objects only.
+		expect(listed(await page({ order: 'desc', sort: 'key' }))).toEqual([
+			'uploads/',
+			'secret/',
+			'logs/',
+		]);
+		const bySize = await page({ sort: 'size', order: 'desc', offset: 6 });
+		expect(listed(bySize)).toEqual(['secret/', 'uploads/', 'hello.txt']);
+		// Folder counts are kept per level; a deeper level has its own.
+		expect((await page({ prefix: 'dokumen/' })).folderTotal).toBe(0);
+		expect((await page({})).folderTotal).toBe(8);
+	});
+
+	it('cancels a bucket list while its metadata is restored, and lists it again only on retry', async () => {
+		// A real session stops Restic on abort; the restore then fails with a session error.
+		snapshots.beforeRestore = () =>
+			new Promise((_resolve, reject) =>
+				snapshots.signal!.addEventListener('abort', () =>
+					reject(Object.assign(new Error('restic was stopped'), { code: 'cancelled' }))
+				)
+			);
+		await service.page('backup-01', bucket('example-bucket'));
+		await new Promise<void>(resolve => {
+			const wait = () => (snapshots.restores.length ? resolve() : setTimeout(wait, 5));
+			wait();
+		});
+		expect(service.cancel('backup-01', { dataDir: DATA, bucket: 'other-bucket' })).toEqual({
+			cancelled: false,
+		});
+		expect(service.cancel('backup-02', { dataDir: DATA, bucket: 'example-bucket' })).toEqual({
+			cancelled: false,
+		});
+		expect(service.cancel('backup-01', { dataDir: DATA, bucket: 'example-bucket' })).toEqual({
+			cancelled: true,
+		});
+		await expect(ready(bucket('example-bucket'))).rejects.toMatchObject({
+			statusCode: 409,
+			message: 'The MinIO object list was cancelled.',
+		});
+		// Nothing of the cancelled list stays on disk, and polling never restarts it.
+		expect(await fsp.readdir(path.join(root, 'catalogs'))).toEqual([]);
+		await expect(service.page('backup-01', bucket('example-bucket'))).rejects.toMatchObject({
+			statusCode: 409,
+		});
+		expect(snapshots.restores).toHaveLength(1);
+		expect(service.cancel('backup-01', { dataDir: DATA, bucket: 'example-bucket' })).toEqual({
+			cancelled: false,
+		});
+
+		snapshots.beforeRestore = undefined;
+		await service.page('backup-01', bucket('example-bucket', { retry: true }));
+		expect((await ready(bucket('example-bucket'))).counts.objects).toBe(11);
+		expect(snapshots.restores).toHaveLength(2);
 	});
 
 	it('refuses erasure-coded deployments, unknown folders and buckets', async () => {
@@ -755,6 +844,156 @@ describe('MinioObjectService', () => {
 			await until(async () =>
 				(await fsp.readdir(path.join(root, 'catalogs'))).length ? undefined : true
 			);
+		});
+
+		describe('backups come first (docs/BACKUP_PRIORITY.md)', () => {
+			let held: boolean;
+			const priority = { held: jest.fn(async (..._backupIds: string[]) => held) };
+			beforeEach(() => {
+				held = false;
+				priority.held.mockClear();
+			});
+			/** Blocks restore `call` until the session is aborted, like a running Restic restore. */
+			const blockRestore = (call: number) => {
+				snapshots.beforeRestore = number =>
+					number === call
+						? new Promise((_resolve, reject) =>
+								snapshots.signal!.addEventListener('abort', () =>
+									reject(Object.assign(new Error('restic was stopped'), { code: 'cancelled' }))
+								)
+							)
+						: undefined;
+			};
+			const pausedAtSecondBatch = async () => {
+				await reset(baseEntries(), batched({ metadataBatchIncludes: 3 }));
+				service.setPriority(priority);
+				held = false;
+				blockRestore(2);
+				expect((await service.page('backup-01', bucket('example-bucket'))).status).toBe('indexing');
+				await until(async () => (snapshots.restores.length === 2 ? true : undefined));
+				held = true;
+				await service.enforce(priority);
+				return until(async () => {
+					const page = await service.page('backup-01', bucket('example-bucket'));
+					return page.status === 'indexing' && page.progress.phase === 'backup-priority'
+						? page.progress
+						: undefined;
+				});
+			};
+
+			it('does not start a list while a backup holds its storage server; Run now starts it', async () => {
+				service.setPriority(priority);
+				held = true;
+				const page = await service.page('backup-01', bucket('example-bucket'));
+				expect(page).toMatchObject({
+					status: 'indexing',
+					retryAfterMs: 5000,
+					progress: { phase: 'backup-priority', batch: 0 },
+				});
+				expect(priority.held).toHaveBeenCalledWith('backup-01');
+				expect(snapshots.restores).toEqual([]);
+				expect(service.activity()).toEqual([]);
+				// Run now starts it, and a backup no longer pauses it.
+				await service.page('backup-01', bucket('example-bucket', { runNow: true }));
+				expect(service.activity()).toMatchObject([{ bucket: 'example-bucket', runNow: true }]);
+				await service.enforce(priority);
+				expect((await ready(bucket('example-bucket'))).counts.objects).toBe(11);
+				expect(snapshots.restores).toHaveLength(1);
+			});
+
+			it('pauses at a batch for a backup, keeps the batches read and resumes once it ends', async () => {
+				const whole = await everything('example-bucket');
+				const progress = await pausedAtSecondBatch();
+				expect(progress.batch).toBe(2);
+				expect(progress.batches).toBeGreaterThan(2);
+				const [activity] = service.activity();
+				expect(activity).toMatchObject({
+					backupId: 'backup-01',
+					bucket: 'example-bucket',
+					state: 'paused',
+					phase: 'backup-priority',
+					runNow: false,
+				});
+				expect(activity.id).toMatch(/^[0-9a-f-]{36}$/);
+				// While held, polls and ticks never restart it.
+				await service.enforce(priority);
+				await service.page('backup-01', bucket('example-bucket'));
+				expect(snapshots.restores).toHaveLength(2);
+				// Nothing of the stopped batch stays in the workspace.
+				const [catalog] = await fsp.readdir(path.join(root, 'catalogs'));
+				expect(await fsp.readdir(path.join(root, 'catalogs', catalog, 'metadata'))).toEqual([]);
+
+				held = false;
+				snapshots.beforeRestore = undefined;
+				await service.enforce(priority);
+				expect(await everything('example-bucket')).toEqual(whole);
+				// Only the paused batch was restored again; the first one was kept.
+				const batches = progress.batches!;
+				expect(snapshots.restores).toHaveLength(batches + 1);
+				expect(snapshots.restores[2]).toEqual(snapshots.restores[1]);
+				expect(snapshots.restores.slice(2)).not.toContainEqual(snapshots.restores[0]);
+			});
+
+			it('lets a paused list run now, or stops it, from the activity list', async () => {
+				await pausedAtSecondBatch();
+				const [paused] = service.activity();
+				expect(service.act('another-id', 'run-now')).toBe(false);
+				snapshots.beforeRestore = undefined;
+				expect(service.act(paused.id, 'run-now')).toBe(true);
+				// Still held, but Run now keeps it running.
+				await service.enforce(priority);
+				expect((await ready(bucket('example-bucket'))).counts.objects).toBe(11);
+				expect(service.activity()).toEqual([]);
+
+				await pausedAtSecondBatch();
+				const [again] = service.activity();
+				expect(service.act(again.id, 'stop')).toBe(true);
+				await expect(ready(bucket('example-bucket'))).rejects.toMatchObject({
+					statusCode: 409,
+					message: 'The MinIO object list was cancelled.',
+				});
+				await until(async () =>
+					(await fsp.readdir(path.join(root, 'catalogs'))).length ? undefined : true
+				);
+				expect(service.act(again.id, 'stop')).toBe(false);
+			}, 30_000);
+
+			it('pauses for a backup when asked through the data folders and object list with Run now', async () => {
+				await reset(baseEntries(), batched({ metadataBatchIncludes: 3 }));
+				service.setPriority(priority);
+				held = true;
+				// A held snapshot index is reported as waiting for the backup, not as indexing.
+				const index = jest
+					.spyOn(snapshots, 'snapshotIndexStatus')
+					.mockResolvedValueOnce({
+						status: 'indexing',
+						snapshotId: SNAPSHOT,
+						entries: 0,
+						elapsedMs: 0,
+						held: true,
+					})
+					.mockResolvedValueOnce({
+						status: 'indexing',
+						snapshotId: SNAPSHOT,
+						entries: 0,
+						elapsedMs: 0,
+						held: true,
+					});
+				expect(await service.dataDirectories('backup-01', false, undefined, true)).toEqual({
+					status: 'indexing',
+					retryAfterMs: 5000,
+					entries: 0,
+					elapsedMs: 0,
+					held: true,
+				});
+				expect(index).toHaveBeenLastCalledWith('backup-01', false, true);
+				expect(await service.page('backup-01', bucket('example-bucket'))).toMatchObject({
+					status: 'indexing',
+					progress: { phase: 'backup-priority' },
+				});
+				expect(index).toHaveBeenLastCalledWith('backup-01', false, undefined);
+				expect(snapshots.restores).toEqual([]);
+			});
 		});
 	});
 });

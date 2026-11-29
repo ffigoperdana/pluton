@@ -96,13 +96,23 @@ export class BackupService {
 		);
 	}
 	/** MinIO data folders found in a Managed Agent snapshot (docs/MINIO_OBJECT_BROWSE.md). */
-	async minioDataDirectories(backupId: string, retry = false, signal?: AbortSignal) {
+	async minioDataDirectories(
+		backupId: string,
+		retry = false,
+		signal?: AbortSignal,
+		runNow = false
+	) {
 		if (!this.minioObjects) throw new AppError(501, 'MinIO object browsing is unavailable.');
-		return this.minioObjects.dataDirectories(backupId, retry, signal);
+		return this.minioObjects.dataDirectories(backupId, retry, signal, runNow);
 	}
 	async minioObjectPage(backupId: string, query: MinioObjectQuery) {
 		if (!this.minioObjects) throw new AppError(501, 'MinIO object browsing is unavailable.');
 		return this.minioObjects.page(backupId, query);
+	}
+	/** Stops the bucket list being built for this source (docs/MINIO_OBJECT_BROWSE.md). */
+	async cancelMinioObjects(backupId: string, query: Pick<MinioObjectQuery, 'dataDir' | 'bucket'>) {
+		if (!this.minioObjects) throw new AppError(501, 'MinIO object browsing is unavailable.');
+		return this.minioObjects.cancel(backupId, query);
 	}
 	/** Streams one verified MinIO object version as its original file. */
 	async downloadMinioObject(...args: Parameters<MinioObjectService['download']>) {
@@ -223,7 +233,8 @@ export class BackupService {
 		action: 'start' | 'status' | 'cancel' | 'page',
 		query: import('../utils/restic/SnapshotComparison').ComparisonQuery = {},
 		retry = false,
-		signal?: AbortSignal
+		signal?: AbortSignal,
+		runNow = false
 	) {
 		const backup = await this.backupStore.getById(backupId);
 		if (!backup) throw new NotFoundError('Backup not found.');
@@ -236,7 +247,7 @@ export class BackupService {
 				state: 'unavailable' as const,
 				reason: 'Verified comparison is unavailable for this repository adapter.',
 			};
-		return this.remoteRecovery.comparison(backupId, action, query, retry, signal);
+		return this.remoteRecovery.comparison(backupId, action, query, retry, signal, runNow);
 	}
 
 	getSnapshotStrategy(deviceId: string, method?: string): SnapshotStrategy {

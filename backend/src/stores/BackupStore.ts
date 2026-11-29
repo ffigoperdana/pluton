@@ -130,6 +130,25 @@ export class BackupStore {
 		return rows.length > 0;
 	}
 
+	/**
+	 * Storages of the backups in progress that started at or after `since`, with the
+	 * same staleness rule as hasActiveBackup (docs/BACKUP_PRIORITY.md).
+	 */
+	async activeStorageIds(since: Date): Promise<string[]> {
+		const seconds = Math.floor(since.getTime() / 1000);
+		const rows = await this.db
+			.selectDistinct({ storageId: backups.storageId })
+			.from(backups)
+			.where(
+				and(
+					sql`coalesce(${backups.inProgress},0)=1`,
+					sql`coalesce(${backups.started}, ${backups.createdAt})>=${seconds}`
+				)
+			)
+			.limit(256);
+		return rows.flatMap(row => (row.storageId ? [row.storageId] : []));
+	}
+
 	/** The latest completed backup of each plan, for at most `maxPlans` plans. */
 	async latestCompletedBackupIds(maxPlans = 200): Promise<string[]> {
 		const plans = await this.db

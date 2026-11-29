@@ -34,6 +34,12 @@ export function minioProgressText(progress: MinioProgress, bytes: (value: number
          return `Indexing the snapshot · ${progress.indexedEntries.toLocaleString()} entries so far`;
       case 'waiting':
          return 'Waiting for another bucket list to finish…';
+      case 'backup-priority':
+         return progress.batch
+            ? `Paused while a backup or replication uses the same storage server. Listing continues with batch ${progress.batch.toLocaleString()}${
+                 progress.batches ? ` of ${progress.batches.toLocaleString()}` : ''
+              } once it ends.`
+            : 'Waiting for a backup or replication on the same storage server to finish…';
       case 'metadata-restore':
          return `Restoring the object metadata${
             progress.batches && progress.batches > 1 && progress.batch

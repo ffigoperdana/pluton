@@ -305,6 +305,110 @@ describe('AttachmentCatalogService', () => {
 		});
 	});
 
+	describe('backups come first (docs/BACKUP_PRIORITY.md)', () => {
+		let held: boolean;
+		const priority = { held: jest.fn(async (..._backupIds: string[]) => held) };
+		const until = async <T>(probe: () => T | undefined | Promise<T | undefined>) => {
+			for (let i = 0; i < 400; i++) {
+				const value = await probe();
+				if (value !== undefined) return value;
+				await new Promise(resolve => setTimeout(resolve, 5));
+			}
+			throw new Error('condition not reached');
+		};
+		/** The next dump read sends one chunk, then waits until it is stopped, like a running stream. */
+		const blockDump = () =>
+			recovery.downloadItem.mockImplementationOnce(
+				async (_backupId: string, _item: string, output: Writable, signal: AbortSignal) => {
+					output.write(source.subarray(0, 64));
+					await new Promise((_resolve, reject) =>
+						signal.addEventListener('abort', () => reject(new AppError(409, 'cancelled')))
+					);
+				}
+			);
+		const paused = async () => {
+			held = false;
+			blockDump();
+			await service.page('backup-files', {});
+			await until(() => (service.activity()[0]?.phase === 'database-dump' ? true : undefined));
+			held = true;
+			await service.enforce(priority);
+			return until(() => {
+				const [activity] = service.activity();
+				return activity?.state === 'paused' ? activity : undefined;
+			});
+		};
+		beforeEach(() => {
+			held = false;
+			priority.held.mockClear();
+			service.setPriority(priority);
+		});
+
+		it('does not start while a backup uses the storage server of either backup it reads', async () => {
+			held = true;
+			const page = await service.page('backup-files', {});
+			expect(page).toMatchObject({
+				status: 'indexing',
+				retryAfterMs: 5000,
+				progress: { phase: 'backup-priority', elapsedMs: 0, dumpBytes: 0 },
+			});
+			expect(priority.held).toHaveBeenCalledWith('backup-files', 'backup-db-near');
+			expect(recovery.downloadItem).not.toHaveBeenCalled();
+			expect(service.activity()).toEqual([]);
+			// Run now starts it and keeps it running.
+			await service.page('backup-files', { runNow: true });
+			expect(service.activity()).toMatchObject([{ runNow: true, databaseBackupId: 'backup-db-near' }]);
+			await service.enforce(priority);
+			await expect(ready()).resolves.toMatchObject({ counts: { attachments: 5 } });
+			expect(recovery.downloadItem).toHaveBeenCalledTimes(1);
+		});
+
+		it('pauses while a backup runs and builds again from the start once it ends', async () => {
+			const activity = await paused();
+			expect(activity).toMatchObject({ backupId: 'backup-files', phase: 'backup-priority', runNow: false });
+			const page = await service.page('backup-files', {});
+			expect(page).toMatchObject({ status: 'indexing', progress: { phase: 'backup-priority', dumpBytes: 0 } });
+			await service.enforce(priority);
+			expect(recovery.downloadItem).toHaveBeenCalledTimes(1);
+			// Nothing of the stopped attempt stays on disk.
+			expect((await fsp.readdir(root)).filter(name => name.startsWith('catalog-'))).toEqual([]);
+			held = false;
+			await service.enforce(priority);
+			await expect(ready()).resolves.toMatchObject({ counts: { attachments: 5 } });
+			expect(recovery.downloadItem).toHaveBeenCalledTimes(2);
+		});
+
+		it('lets a paused catalog run now, or stops it, from the activity list', async () => {
+			const first = await paused();
+			expect(service.act('another-id', 'run-now')).toBe(false);
+			expect(service.act(first.id, 'run-now')).toBe(true);
+			await service.enforce(priority);
+			await expect(ready()).resolves.toMatchObject({ counts: { attachments: 5 } });
+
+			await service.close();
+			service = new AttachmentCatalogService(
+				{ getById: async id => plans.get(id) || null },
+				{
+					getById: async id => (id === 'backup-files' ? (filesBackup as any) : null),
+					completedNear: async () => near,
+				},
+				recovery,
+				root
+			);
+			service.setPriority(priority);
+			const second = await paused();
+			expect(service.act(second.id, 'stop')).toBe(true);
+			const failure = await until(() =>
+				service.page('backup-files', {}).then(
+					() => undefined,
+					error => error
+				)
+			);
+			expect(failure).toMatchObject({ statusCode: 409, message: 'The attachment catalog was cancelled.' });
+			expect(service.act(second.id, 'stop')).toBe(false);
+		});
+	});
+
 	it('keeps catalogs bounded and removes generated directories on restart', async () => {
 		await fsp.mkdir(path.join(root, `catalog-${'d'.repeat(24)}`), { recursive: true });
 		await fsp.writeFile(path.join(root, 'unrelated.txt'), 'keep');

@@ -4,6 +4,7 @@ import Modal from '../../common/Modal/Modal';
 import Icon from '../../common/Icon/Icon';
 import { API_URL } from '../../../utils/constants';
 import {
+   BackupPriorityWait,
    detailBackup,
    comparisonFailureMessage,
    snapshotRequest,
@@ -197,6 +198,19 @@ export default function SnapshotDetails({
                                  {review.action.error?.message ||
                                     review.query.error?.message ||
                                     'Comparison unavailable. Retry explicitly; browsing remains available.'}
+                                 {review.action.error instanceof BackupPriorityWait && (
+                                    <>
+                                       {' '}
+                                       <button
+                                          type="button"
+                                          className={classes.secondaryButton}
+                                          disabled={review.action.isPending}
+                                          onClick={() => review.action.mutate('run-now')}
+                                       >
+                                          Run now
+                                       </button>
+                                    </>
+                                 )}
                               </p>
                            )}
                            {review.query.data?.state === 'ready' && (

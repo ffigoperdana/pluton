@@ -267,3 +267,97 @@ test('cancellation during JSON body reading remains cancellation rather than a s
    abort.abort();
    await assert.rejects(request, (error: any) => error.name === 'AbortError');
 });
+
+test('an index held for a backup passes through, and panels sharing its probe keep held', async () => {
+   let calls = 0,
+      held = true,
+      release!: () => void,
+      entered!: () => void;
+   let gate = new Promise<void>((resolve) => {
+      release = resolve;
+   });
+   let started = new Promise<void>((resolve) => {
+      entered = resolve;
+   });
+   const transport = createManagedSnapshotTransport(async () => {
+      calls++;
+      if (calls > 1) {
+         entered();
+         await gate;
+      }
+      return Response.json({ success: true, result: { status: 'indexing', retryAfterMs: 1, ...(held ? { held: true } : {}) } }, { status: 202 });
+   });
+   assert.deepEqual(await transport(api, 'backup-01', query), { status: 'indexing', retryAfterMs: 1, held: true });
+   // The folder panel waits for the file panel's probe and gets a deduplicated answer.
+   const file = transport(api, 'backup-01', query);
+   await started;
+   const folder = transport(api, 'backup-01', { ...query, directoriesOnly: true });
+   release();
+   assert.deepEqual(await file, { status: 'indexing', retryAfterMs: 1, held: true });
+   const shared = await folder;
+   assert.equal(shared.status, 'indexing');
+   assert.equal(shared.status === 'indexing' && shared.held, true);
+   assert.equal(calls, 2);
+
+   // Once the backup ends, the deduplicated answer no longer claims the index is held.
+   held = false;
+   gate = new Promise<void>((resolve) => {
+      release = resolve;
+   });
+   started = new Promise<void>((resolve) => {
+      entered = resolve;
+   });
+   const nextFile = transport(api, 'backup-01', query);
+   await started;
+   const nextFolder = transport(api, 'backup-01', { ...query, directoriesOnly: true });
+   release();
+   assert.deepEqual(await nextFile, { status: 'indexing', retryAfterMs: 1 });
+   assert.equal('held' in (await nextFolder), false);
+   assert.equal(calls, 3);
+});
+
+test('an indexing answer with any held value other than true fails closed', async () => {
+   for (const held of [false, 'true', 1, null]) {
+      const transport = createManagedSnapshotTransport(async () =>
+         Response.json({ success: true, result: { status: 'indexing', retryAfterMs: 1000, held } }),
+      );
+      await assert.rejects(transport(api, 'backup-01', query), /unavailable/);
+   }
+});
+
+test('Run now asks the server at once instead of waiting for the indexing cooldown', async () => {
+   const urls: URL[] = [];
+   const transport = createManagedSnapshotTransport(
+      async (input) => {
+         const url = new URL(String(input));
+         urls.push(url);
+         const runNow = url.searchParams.get('runNow') === 'true';
+         return Response.json({
+            success: true,
+            result: { status: 'indexing', retryAfterMs: runNow ? 2000 : 60_000, ...(runNow ? {} : { held: true }) },
+         });
+      },
+      () => 0,
+   );
+   assert.deepEqual(await transport(api, 'backup-01', query), { status: 'indexing', retryAfterMs: 60_000, held: true });
+   assert.equal(urls[0].searchParams.has('runNow'), false);
+
+   // An ordinary poll waits for the cooldown and sends nothing.
+   const abort = new AbortController();
+   const waiting = transport(api, 'backup-01', query, abort.signal);
+   await new Promise((resolve) => setTimeout(resolve, 20));
+   assert.equal(urls.length, 1);
+   abort.abort();
+   await assert.rejects(waiting, (error: any) => error.name === 'AbortError');
+
+   assert.deepEqual(await transport(api, 'backup-01', { ...query, runNow: true }), { status: 'indexing', retryAfterMs: 2000 });
+   assert.equal(urls.length, 2);
+   assert.equal(urls[1].pathname, '/api/backups/backup-01/files/page');
+   assert.equal(urls[1].searchParams.get('runNow'), 'true');
+   assert.equal(urls[1].searchParams.get('path'), query.path);
+});
+
+test('the page URL carries runNow only when it is set', () => {
+   assert.equal(new URL(managedSnapshotPageUrl(api, 'backup-01', query)).searchParams.has('runNow'), false);
+   assert.equal(new URL(managedSnapshotPageUrl(api, 'backup-01', { ...query, runNow: true })).searchParams.get('runNow'), 'true');
+});

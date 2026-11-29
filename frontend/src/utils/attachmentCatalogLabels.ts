@@ -36,6 +36,10 @@ export function catalogProgressText(progress: Progress, bytes: (value: number) =
    switch (progress.phase) {
       case 'waiting':
          return 'Waiting for another attachment list to finish…';
+      case 'backup-priority':
+         return progress.elapsedMs
+            ? 'Paused while a backup or replication uses the same storage server. The list starts again once it ends.'
+            : 'Waiting for a backup or replication on the same storage server to finish…';
       case 'database-dump': {
          const read = bytes(progress.dumpBytes);
          return `Reading the database dump: ${read}${progress.dumpTotal ? ` of at most ${bytes(progress.dumpTotal)}` : ''} · ${progress.attachments.toLocaleString()} attachments found`;

@@ -9,9 +9,12 @@ export type ManagedSnapshotQuery = {
    order: 'asc' | 'desc';
    directoriesOnly?: boolean;
    retry?: boolean;
+   /** Starts the index while a backup uses its storage server. */
+   runNow?: boolean;
 };
 export type ManagedSnapshotPage =
-   | { status: 'indexing'; retryAfterMs: number }
+   /** `held`: the index waits for a backup or replication on the same storage server. */
+   | { status: 'indexing'; retryAfterMs: number; held?: true }
    | {
         status: 'ready';
         files: FileItem[];
@@ -104,7 +107,14 @@ async function readPage(response: Response, query: ManagedSnapshotQuery, now: nu
    }
    const page = data.result;
    const integer = (value: unknown) => Number.isSafeInteger(value) && (value as number) >= 0;
-   if (page?.status === 'indexing' && integer(page.retryAfterMs) && page.retryAfterMs > 0 && page.retryAfterMs <= 60_000) return page;
+   if (
+      page?.status === 'indexing' &&
+      integer(page.retryAfterMs) &&
+      page.retryAfterMs > 0 &&
+      page.retryAfterMs <= 60_000 &&
+      (page.held === undefined || page.held === true)
+   )
+      return page;
    if (
       page?.status === 'ready' &&
       Array.isArray(page.files) &&
@@ -130,7 +140,7 @@ async function readPage(response: Response, query: ManagedSnapshotQuery, now: nu
  * Errors stop automatic polling; explicit retries still honor Retry-After.
  */
 export function createManagedSnapshotTransport(fetcher: typeof fetch = (...args) => fetch(...args), now = Date.now) {
-   type State = { indexing?: boolean; notBefore: number; error?: ManagedSnapshotPageError; probe?: Promise<ManagedSnapshotPage> };
+   type State = { indexing?: boolean; held?: boolean; notBefore: number; error?: ManagedSnapshotPageError; probe?: Promise<ManagedSnapshotPage> };
    const states = new Map<string, State>();
    const wait = (promise: Promise<unknown>, signal?: AbortSignal) =>
       new Promise<void>((resolve, reject) => {
@@ -169,7 +179,8 @@ export function createManagedSnapshotTransport(fetcher: typeof fetch = (...args)
          states.set(key, state);
       }
       if (state.error && state.notBefore > now()) throw state.error;
-      while (state.indexing) {
+      // Run now asks the server at once instead of waiting for the next poll.
+      while (state.indexing && !query.runNow) {
          if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
          if (state.probe) {
             try {
@@ -177,7 +188,8 @@ export function createManagedSnapshotTransport(fetcher: typeof fetch = (...args)
             } catch (error) {
                if (signal?.aborted || error instanceof ManagedSnapshotPageError) throw error;
             }
-            if (state.indexing) return { status: 'indexing', retryAfterMs: Math.max(1000, state.notBefore - now()) };
+            if (state.indexing)
+               return { status: 'indexing', retryAfterMs: Math.max(1000, state.notBefore - now()), ...(state.held ? { held: true as const } : {}) };
          } else if (state.notBefore > now()) {
             // Wait without retaining an abort listener or a timer after unmount.
             await new Promise<void>((resolve, reject) => {
@@ -206,6 +218,7 @@ export function createManagedSnapshotTransport(fetcher: typeof fetch = (...args)
             const page = await readPage(response, query, now());
             if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
             state!.indexing = page.status === 'indexing';
+            state!.held = page.status === 'indexing' && page.held === true;
             state!.notBefore = page.status === 'indexing' ? now() + page.retryAfterMs : 0;
             state!.error = undefined;
             return page;
