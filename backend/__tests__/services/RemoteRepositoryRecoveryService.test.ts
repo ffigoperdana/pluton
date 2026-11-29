@@ -870,6 +870,138 @@ describe('Phase 4 remote managed repository recovery', () => {
 		);
 	});
 
+	describe('backups come first (docs/BACKUP_PRIORITY.md)', () => {
+		let held: boolean;
+		const priority = { held: jest.fn(async (..._backupIds: string[]) => held) };
+		const until = async <T>(probe: () => T | undefined | Promise<T | undefined>) => {
+			for (let i = 0; i < 400; i++) {
+				const value = await probe();
+				if (value !== undefined) return value;
+				await new Promise(resolve => setTimeout(resolve, 5));
+			}
+			throw new Error('condition not reached');
+		};
+		/** Listings run until their session is aborted, like a long Restic listing. */
+		const blockListing = () => {
+			const original = withSession.getMockImplementation()!;
+			withSession.mockImplementation(async (access, callback, signal?: AbortSignal) =>
+				original(
+					access,
+					(value: ManagedRepositorySession) =>
+						callback({
+							...value,
+							streamFiles: () =>
+								new Promise((_resolve, reject) =>
+									signal?.addEventListener(
+										'abort',
+										() => reject(new ManagedRepositoryAccessError('cancelled')),
+										{ once: true }
+									)
+								),
+						}),
+					signal
+				)
+			);
+			return () => withSession.mockImplementation(original);
+		};
+		const indexActivity = () => service.activity().filter(item => item.kind === 'snapshot-index');
+		beforeEach(() => {
+			held = false;
+			priority.held.mockClear();
+			service.setPriority(priority);
+		});
+
+		it('does not start a Browse index while a backup holds its storage server; Run now starts it', async () => {
+			held = true;
+			await expect(service.snapshotIndexStatus('backup-01')).resolves.toEqual({
+				status: 'indexing',
+				snapshotId,
+				entries: 0,
+				elapsedMs: 0,
+				held: true,
+			});
+			await expect(service.browsePage('backup-01', {})).resolves.toEqual({
+				status: 'indexing',
+				retryAfterMs: 5000,
+				indexedEntries: 0,
+				elapsedMs: 0,
+				held: true,
+			});
+			expect(priority.held).toHaveBeenCalledWith('backup-01');
+			expect(session.streamFiles).not.toHaveBeenCalled();
+			// Run now starts it, and a backup no longer pauses it.
+			await expect(service.browsePage('backup-01', { runNow: true })).resolves.toMatchObject({
+				status: 'indexing',
+			});
+			await service.enforce(priority);
+			const ready = await until(async () => {
+				const page = await service.browsePage('backup-01', {});
+				return page.status === 'indexing' ? undefined : page;
+			});
+			expect(ready).toMatchObject({ snapshotId });
+		});
+
+		it('pauses a Browse index for a backup and builds it again once the backup ends', async () => {
+			const restore = blockListing();
+			await service.snapshotIndexStatus('backup-01');
+			const [build] = await until(() => (indexActivity().length ? indexActivity() : undefined));
+			expect(build).toMatchObject({ source: 'browse', backupId: 'backup-01', runNow: false, inUse: false });
+			expect(build.id).toMatch(/^[a-f0-9]{32}$/);
+			held = true;
+			await service.enforce(priority);
+			expect(indexActivity()).toEqual([]);
+			// Polls while held report the wait and start nothing.
+			await expect(service.snapshotIndexStatus('backup-01')).resolves.toMatchObject({ held: true });
+			expect(indexActivity()).toEqual([]);
+			restore();
+			held = false;
+			const state = await until(async () => {
+				const value = await service.snapshotIndexStatus('backup-01');
+				return value.status === 'ready' ? value : undefined;
+			});
+			expect(state).toEqual({ status: 'ready', snapshotId });
+		});
+
+		it('never pauses or stops an index a download waits on', async () => {
+			const restore = blockListing();
+			const download = new AbortController();
+			const reading = service.withSnapshotIndex('backup-01', index => index.count, download.signal);
+			const [build] = await until(() => (indexActivity().length ? indexActivity() : undefined));
+			expect(build).toMatchObject({ source: 'recovery', inUse: true });
+			held = true;
+			await service.enforce(priority);
+			expect(indexActivity()).toHaveLength(1);
+			await expect(service.act(build.id, 'stop')).rejects.toMatchObject({
+				statusCode: 409,
+				message: 'A download or a restore is waiting for this index.',
+			});
+			await expect(service.act(build.id, 'run-now')).rejects.toMatchObject({ statusCode: 409 });
+			download.abort();
+			await expect(reading).rejects.toMatchObject({ code: 'cancelled' });
+			restore();
+		});
+
+		it('stops a Browse index from the activity list, or keeps it running despite backups', async () => {
+			const restore = blockListing();
+			await service.snapshotIndexStatus('backup-01');
+			const [build] = await until(() => (indexActivity().length ? indexActivity() : undefined));
+			await expect(service.act(build.id, 'run-now')).resolves.toBe(true);
+			held = true;
+			await service.enforce(priority);
+			expect(indexActivity()).toMatchObject([{ runNow: true }]);
+			await expect(service.act(build.id, 'stop')).resolves.toBe(true);
+			await expect(service.snapshotIndexStatus('backup-01')).rejects.toMatchObject({
+				code: 'cancelled',
+			});
+			await expect(service.act(build.id, 'stop')).resolves.toBe(false);
+			restore();
+			held = false;
+			await expect(service.snapshotIndexStatus('backup-01', true)).resolves.toMatchObject({
+				status: 'indexing',
+			});
+		});
+	});
+
 	describe('Phase 6 reuse of exact staged restore', () => {
 		const binding = () => ({
 			planId: 'plan-01',

@@ -83,6 +83,37 @@ import {
 	type SelectedDownloadHeaders,
 } from '../utils/restic/SelectedSnapshotDownload';
 import type { ManagedRestoreSummary } from '../utils/restic/ManagedSftpRepositorySession';
+import {
+	BackupPriorityError,
+	type BackupPriority,
+	type BackupPriorityParticipant,
+} from './BackupPriorityGuard';
+
+/** A Browse index or a comparison this server runs, for the activity list (docs/BACKUP_PRIORITY.md). */
+export type RecoveryActivity =
+	| {
+			kind: 'snapshot-index';
+			id: string;
+			backupId?: string;
+			source: 'browse' | 'prepared' | 'recovery';
+			entries: number;
+			elapsedMs: number;
+			runNow: boolean;
+			/** A download or a restore waits on this index, so it cannot be stopped. */
+			inUse: boolean;
+	  }
+	| {
+			kind: 'snapshot-comparison';
+			id: string;
+			backupId: string;
+			previousBackupId: string;
+			entries: number;
+			elapsedMs: number;
+	  };
+
+/** Opaque activity ID of an index or comparison key: the key itself never leaves the server. */
+const activityId = (kind: 'index' | 'comparison', key: string) =>
+	crypto.createHash('sha256').update(`activity:${kind}:${key}`).digest('hex').slice(0, 32);
 
 export type ManagedSnapshotFiles = {
 	snapshotId: string;
@@ -156,7 +187,7 @@ export type PreparedIndexAdmission =
  * Consumes managed Phase 4 metadata; never registers a Legacy repository, uses
  * the backup lifecycle executor, or issues commands to a source agent.
  */
-export class RemoteRepositoryRecoveryService {
+export class RemoteRepositoryRecoveryService implements BackupPriorityParticipant {
 	private readonly jobs = new Map<string, { controller: AbortController; done: Promise<void> }>();
 	/** Plan ID to the key of its prepared index; in memory, like the indexes themselves. */
 	private readonly preparedByPlan = new Map<string, string>();
@@ -165,6 +196,15 @@ export class RemoteRepositoryRecoveryService {
 	private readonly downloads = new ManagedDownloadPreparation();
 	private readonly indexes: ManagedSnapshotIndexCache;
 	private readonly comparisons: SnapshotComparisonCache;
+	private priority?: BackupPriority;
+	/**
+	 * Backups of the indexes being built, by index key: Browse builds wait and pause
+	 * for backups unless started with "Run now" (docs/BACKUP_PRIORITY.md).
+	 */
+	private readonly indexOwners = new Map<
+		string,
+		{ backupId: string; source: 'browse' | 'prepared' | 'recovery'; runNow: boolean }
+	>();
 
 	constructor(
 		private readonly repositories: RemoteManagedRepositoryStore,
@@ -201,6 +241,112 @@ export class RemoteRepositoryRecoveryService {
 		for (const job of this.jobs.values()) job.controller.abort();
 		await Promise.allSettled([...this.jobs.values()].map(job => job.done));
 		await this.indexes.close();
+	}
+
+	/** Backups come first: Browse indexes and comparisons wait for them (docs/BACKUP_PRIORITY.md). */
+	setPriority(priority: BackupPriority) {
+		this.priority = priority;
+	}
+
+	/**
+	 * Stops the Browse index builds a backup now holds. A stopped build is discarded and
+	 * Browse starts it again once nothing holds it; Restic keeps what it cached. Builds a
+	 * download or a restore waits on, prepared builds and "Run now" builds keep running.
+	 */
+	async enforce(priority: BackupPriority) {
+		const building = new Set(this.indexes.building().map(build => build.key));
+		for (const [key, owner] of [...this.indexOwners]) {
+			if (!building.has(key)) {
+				this.indexOwners.delete(key);
+				continue;
+			}
+			if (owner.source !== 'browse' || owner.runNow || !(await priority.held(owner.backupId)))
+				continue;
+			if (await this.indexes.defer(key).catch(() => false)) {
+				this.indexOwners.delete(key);
+				planLogger('snapshot-index').info({}, 'Browse index paused for a backup.');
+			}
+		}
+	}
+
+	/** Browse indexes and comparisons being built, for the activity list. */
+	activity(): RecoveryActivity[] {
+		const builds = this.indexes.building().map((build): RecoveryActivity => {
+			const owner = this.indexOwners.get(build.key);
+			return {
+				kind: 'snapshot-index',
+				id: activityId('index', build.key),
+				...(owner ? { backupId: owner.backupId } : {}),
+				source: build.prepared ? 'prepared' : owner?.source || 'recovery',
+				entries: build.entries,
+				elapsedMs: build.elapsedMs,
+				runNow: !!owner?.runNow,
+				inUse: build.readers > 0,
+			};
+		});
+		const comparisons = this.comparisons.preparing().map(
+			(job): RecoveryActivity => ({
+				kind: 'snapshot-comparison',
+				id: activityId('comparison', job.key),
+				backupId: job.currentBackupId,
+				previousBackupId: job.previousBackupId,
+				entries: job.processedEntries,
+				elapsedMs: Math.max(0, Date.now() - job.started),
+			})
+		);
+		return [...builds, ...comparisons];
+	}
+
+	/**
+	 * Stops, or keeps running despite backups, the index or comparison with this activity
+	 * ID. Returns false when nothing has the ID; refuses an index a download or restore waits on.
+	 */
+	async act(id: string, action: 'stop' | 'run-now'): Promise<boolean> {
+		for (const build of this.indexes.building()) {
+			if (activityId('index', build.key) !== id) continue;
+			const owner = this.indexOwners.get(build.key);
+			if (action === 'run-now') {
+				if (!owner || owner.source !== 'browse')
+					throw new AppError(409, 'Only a Browse index waits for backups.');
+				owner.runNow = true;
+				return true;
+			}
+			if (build.readers > 0)
+				throw new AppError(409, 'A download or a restore is waiting for this index.');
+			if (build.prepared) {
+				if (await this.indexes.preempt(build.key)) return true;
+				throw new AppError(409, 'Browse is using this index, so it keeps running.');
+			}
+			if (!(await this.indexes.stop(build.key)))
+				throw new AppError(409, 'This index can no longer be stopped.');
+			return true;
+		}
+		for (const job of this.comparisons.preparing()) {
+			if (activityId('comparison', job.key) !== id) continue;
+			if (action === 'run-now')
+				throw new AppError(409, 'A running comparison does not wait for backups.');
+			await this.comparisons.cancel(job.key);
+			return true;
+		}
+		return false;
+	}
+
+	/** Browse builds wait for backups; any other build is recorded for the activity list. */
+	private ownIndex(
+		key: string,
+		backupId: string,
+		source: 'browse' | 'prepared' | 'recovery',
+		runNow = false
+	) {
+		const owner = this.indexOwners.get(key);
+		if (owner) {
+			if (runNow) owner.runNow = true;
+			return;
+		}
+		if (this.indexOwners.size >= 64)
+			for (const known of [...this.indexOwners.keys()])
+				if (this.indexes.status(known) !== 'indexing') this.indexOwners.delete(known);
+		if (this.indexOwners.size < 64) this.indexOwners.set(key, { backupId, source, runNow });
 	}
 	private async comparisonContext(backupId: string) {
 		const current = await this.context(backupId);
@@ -303,7 +449,8 @@ export class RemoteRepositoryRecoveryService {
 		action: 'start' | 'status' | 'cancel' | 'page',
 		query: ComparisonQuery = {},
 		retry = false,
-		signal?: AbortSignal
+		signal?: AbortSignal,
+		runNow = false
 	) {
 		const {
 			current,
@@ -314,6 +461,16 @@ export class RemoteRepositoryRecoveryService {
 			skippedCandidates,
 			diagnostic,
 		} = await this.comparisonContext(backupId);
+		// A new comparison waits while a backup uses the storage server (docs/BACKUP_PRIORITY.md).
+		if (
+			action === 'start' &&
+			!runNow &&
+			previous &&
+			key &&
+			this.comparisons.status(key).state !== 'preparing' &&
+			(await this.priority?.held(backupId, previous.backupId))
+		)
+			throw new BackupPriorityError();
 		if (!previous || !key || !currentEvidence || !previousEvidence) {
 			const failure = new SnapshotComparisonError(diagnostic || 'historical-metadata-incomplete');
 			return {
@@ -794,11 +951,20 @@ export class RemoteRepositoryRecoveryService {
 		if (failure) throw failure;
 		const state = this.indexes.status(key);
 		if (state === 'missing' || state === 'indexing') {
+			if (await this.heldIndex(state, backupId, query.runNow))
+				return {
+					status: 'indexing' as const,
+					retryAfterMs: 5000,
+					indexedEntries: 0,
+					elapsedMs: 0,
+					held: true as const,
+				};
 			await this.indexes.start(
 				key,
 				(append, buildSignal) => this.populateIndex(context, append, buildSignal),
 				true
 			);
+			this.ownIndex(key, backupId, 'browse', query.runNow);
 			const elapsedMs = this.indexes.inspect(key)?.elapsedMs || 0;
 			return {
 				status: 'indexing' as const,
@@ -812,6 +978,11 @@ export class RemoteRepositoryRecoveryService {
 			index => ({ ...index.page(query), snapshotId: context.snapshotId }),
 			signal
 		);
+	}
+
+	/** A missing Browse index is not started while a backup uses its storage server. */
+	private async heldIndex(state: string, backupId: string, runNow = false) {
+		return state === 'missing' && !runNow && !!(await this.priority?.held(backupId));
 	}
 
 	/** Admit only local authorization/binding work; client disconnect never owns the job. */
@@ -1048,7 +1219,7 @@ export class RemoteRepositoryRecoveryService {
 	 * Starts (never waits for) the verified metadata index of a managed snapshot,
 	 * like Browse paging does, and reports whether it is ready.
 	 */
-	async snapshotIndexStatus(backupId: string, retry = false) {
+	async snapshotIndexStatus(backupId: string, retry = false, runNow = false) {
 		const context = await this.context(backupId);
 		const key = this.indexKey(context);
 		if (retry) await this.indexes.retry(key);
@@ -1056,11 +1227,20 @@ export class RemoteRepositoryRecoveryService {
 		if (failure) throw failure;
 		const state = this.indexes.status(key);
 		if (state === 'missing' || state === 'indexing') {
+			if (await this.heldIndex(state, backupId, runNow))
+				return {
+					status: 'indexing' as const,
+					snapshotId: context.snapshotId,
+					entries: 0,
+					elapsedMs: 0,
+					held: true,
+				};
 			await this.indexes.start(
 				key,
 				(append, buildSignal) => this.populateIndex(context, append, buildSignal),
 				true
 			);
+			this.ownIndex(key, backupId, 'browse', runNow);
 			return {
 				status: 'indexing' as const,
 				snapshotId: context.snapshotId,
@@ -1104,6 +1284,7 @@ export class RemoteRepositoryRecoveryService {
 				? { status: 'busy' }
 				: { status: 'failed' };
 		}
+		this.ownIndex(key, backupId, 'prepared');
 		const result = admission.result.then(async outcome => {
 			if (outcome === 'ready') {
 				// The plan's previous prepared snapshot gives up its slot once this one is ready.
@@ -1654,8 +1835,11 @@ export class RemoteRepositoryRecoveryService {
 		signal?: AbortSignal,
 		validating?: () => void
 	): Promise<T> {
+		const key = this.indexKey(context);
+		// Downloads, restores and recovery reads never wait for backups; recorded for the activity list.
+		if (this.indexes.status(key) === 'missing') this.ownIndex(key, context.backupId, 'recovery');
 		return this.indexes.use(
-			this.indexKey(context),
+			key,
 			(append, buildSignal) => this.populateIndex(context, append, buildSignal),
 			async index => {
 				validating?.();

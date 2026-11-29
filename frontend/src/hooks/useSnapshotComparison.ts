@@ -15,14 +15,15 @@ export function useSnapshotComparison(backupId: string, enabled: boolean) {
       refetchInterval: (state) => (state.state.status !== 'error' && state.state.data?.state === 'preparing' ? 2000 : false),
    });
    const action = useMutation({
-      mutationFn: (operation: 'start' | 'cancel') =>
+      // `run-now` starts the comparison while a backup uses the storage server.
+      mutationFn: (operation: 'start' | 'run-now' | 'cancel') =>
          snapshotRequest<ComparisonStatus>(
             API_URL,
             backupId,
             'comparison',
             undefined,
-            operation === 'start' ? 'POST' : 'DELETE',
-            operation === 'start' ? { retry: true } : {},
+            operation === 'cancel' ? 'DELETE' : 'POST',
+            operation === 'cancel' ? {} : operation === 'run-now' ? { retry: true, runNow: true } : { retry: true },
          ),
       retry: false,
       onSuccess: (value) => client.setQueryData(key, value),

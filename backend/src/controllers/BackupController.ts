@@ -16,7 +16,13 @@ import {
 	ManagedExportError,
 	type ManagedExportMode,
 } from '../utils/restic/ManagedExportPolicy';
+import { BackupPriorityError } from '../services/BackupPriorityGuard';
 
+/** "Run now" (docs/BACKUP_PRIORITY.md): start or keep a read while a backup uses its storage server. */
+const runNow = z
+	.enum(['true', 'false'])
+	.transform(value => value === 'true')
+	.optional();
 const pageQuery = z.strictObject({
 	path: z.string().max(1025).optional(),
 	search: z.string().trim().max(128).optional(),
@@ -42,6 +48,7 @@ const pageQuery = z.strictObject({
 		.enum(['true', 'false'])
 		.transform(value => value === 'true')
 		.optional(),
+	runNow,
 });
 const attachmentQuery = z.strictObject({
 	search: z.string().trim().max(128).optional(),
@@ -68,6 +75,7 @@ const attachmentQuery = z.strictObject({
 		.enum(['true', 'false'])
 		.transform(value => value === 'true')
 		.optional(),
+	runNow,
 });
 const controlFree = (value: string) =>
 	![...value].some(
@@ -112,6 +120,7 @@ const minioObjectQuery = z.strictObject({
 		.enum(['true', 'false'])
 		.transform(value => value === 'true')
 		.optional(),
+	runNow,
 });
 /** RFC 5987 value: percent-encode everything outside attr-char. */
 const rfc5987 = (value: string) =>
@@ -120,7 +129,9 @@ const rfc5987 = (value: string) =>
 		character => '%' + character.charCodeAt(0).toString(16).toUpperCase()
 	);
 const failureCode = (error: unknown) =>
-	error instanceof SnapshotIndexError || error instanceof ManagedExportError
+	error instanceof BackupPriorityError
+		? { code: error.code }
+		: error instanceof SnapshotIndexError || error instanceof ManagedExportError
 		? { code: error.code, reason: error.reason }
 		: error instanceof ManagedRepositoryAccessError
 			? { code: error.code }
@@ -146,7 +157,7 @@ export class BackupController {
 		const request = this.downloadRequest(req, res);
 		try {
 			const query = pageQuery
-				.omit({ retry: true, directoriesOnly: true })
+				.omit({ retry: true, directoriesOnly: true, runNow: true })
 				.extend({
 					change: z.enum(['added', 'modified', 'unchanged', 'deleted']).optional(),
 					recursive: z
@@ -156,7 +167,9 @@ export class BackupController {
 					view: z.literal('files').optional(),
 				})
 				.safeParse(req.query);
-			const body = z.strictObject({ retry: z.boolean().optional() }).safeParse(req.body || {});
+			const body = z
+				.strictObject({ retry: z.boolean().optional(), runNow: z.boolean().optional() })
+				.safeParse(req.body || {});
 			if (
 				!query.success ||
 				!body.success ||
@@ -179,7 +192,8 @@ export class BackupController {
 				action,
 				query.data,
 				body.data.retry,
-				request.signal
+				request.signal,
+				body.data.runNow
 			);
 			res.setHeader('Cache-Control', 'private, no-store');
 			if ('state' in result && result.state === 'preparing') res.setHeader('Retry-After', '2');
@@ -262,14 +276,15 @@ export class BackupController {
 		const request = this.downloadRequest(req, res);
 		try {
 			const query = z
-				.strictObject({ retry: z.enum(['true', 'false']).optional() })
+				.strictObject({ retry: z.enum(['true', 'false']).optional(), runNow })
 				.safeParse(req.query);
 			if (!query.success) throw new AppError(400, 'MinIO data folder request is invalid.');
 			res.setHeader('Cache-Control', 'private, no-store');
 			const result = await this.backupService.minioDataDirectories(
 				req.params.id,
 				query.data.retry === 'true',
-				request.signal
+				request.signal,
+				query.data.runNow
 			);
 			if (result.status === 'indexing') res.setHeader('Retry-After', '2');
 			res.status(result.status === 'indexing' ? 202 : 200).json({ success: true, result });

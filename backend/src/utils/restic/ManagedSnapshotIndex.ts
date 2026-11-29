@@ -176,6 +176,8 @@ export type SnapshotPageQuery = {
 	order?: 'asc' | 'desc';
 	directoriesOnly?: boolean;
 	retry?: boolean;
+	/** Starts or keeps the index while a backup uses its storage server (docs/BACKUP_PRIORITY.md). */
+	runNow?: boolean;
 };
 type Row = {
 	path: string;
@@ -472,6 +474,10 @@ type Entry = {
 	retainUntil?: number;
 	/** Requested by Browse, a download or a restore, so never preempted. */
 	claimed?: boolean;
+	/** Stopped for a backup (docs/BACKUP_PRIORITY.md): missing until it is removed. */
+	deferred?: boolean;
+	/** Stopped by a person: fails as cancelled until it is retried. */
+	stopped?: boolean;
 };
 /** Outcome of a background preparation, as its queue needs it. */
 export type PreparedIndexResult = 'ready' | 'failed' | 'cancelled';
@@ -519,10 +525,57 @@ export class ManagedSnapshotIndexCache {
 	}
 	status(key: string) {
 		const entry = this.entries.get(key);
+		if (entry?.deferred) return 'missing';
 		return entry?.index ? 'ready' : entry?.error ? 'failed' : entry ? 'indexing' : 'missing';
 	}
 	failure(key: string) {
-		return this.entries.get(key)?.error;
+		const entry = this.entries.get(key);
+		return entry?.deferred ? undefined : entry?.error;
+	}
+	/** Indexes being built, for the activity list: no path, binding or credential. */
+	building() {
+		return [...this.entries]
+			.filter(([, entry]) => !entry.settled && !entry.deferred)
+			.map(([key, entry]) => ({
+				key,
+				entries: entry.count,
+				elapsedMs: Math.max(0, Date.now() - entry.started),
+				prepared: !!entry.prepared,
+				readers: entry.readers,
+			}));
+	}
+	/**
+	 * Stops an on-demand build that no download or restore waits on, while a backup
+	 * uses its storage server (docs/BACKUP_PRIORITY.md). It is discarded, so the next
+	 * Browse request finds it missing; Restic keeps what it already cached.
+	 */
+	async defer(key: string) {
+		return this.exclusive(async () => {
+			const entry = this.entries.get(key);
+			if (!entry || entry.prepared || entry.settled || entry.readers || entry.deferred)
+				return false;
+			entry.deferred = true;
+			entry.controller.abort();
+			await entry.promise.catch(() => undefined);
+			this.report('preempted', entry);
+			if (this.entries.get(key) === entry && !entry.readers) await this.remove(key, entry);
+			return true;
+		});
+	}
+	/**
+	 * Stops an on-demand build that no download or restore waits on, at a person's
+	 * request. It fails as cancelled, so Browse polling does not start it again.
+	 */
+	async stop(key: string) {
+		return this.exclusive(async () => {
+			const entry = this.entries.get(key);
+			if (!entry || entry.prepared || entry.settled || entry.readers || entry.deferred)
+				return false;
+			entry.stopped = true;
+			entry.controller.abort();
+			await entry.promise.catch(() => undefined);
+			return true;
+		});
 	}
 	private preparedCount() {
 		return [...this.entries.values()].filter(entry => entry.prepared).length;
@@ -703,8 +756,11 @@ export class ManagedSnapshotIndexCache {
 				return index;
 			})
 			.catch(error => {
-				entry.error =
-					error instanceof AppError ? error : new SnapshotIndexError('index-unavailable');
+				entry.error = entry.stopped
+					? new SnapshotIndexError('cancelled')
+					: error instanceof AppError
+						? error
+						: new SnapshotIndexError('index-unavailable');
 				this.report(
 					'failed',
 					entry,

@@ -50,7 +50,7 @@ const BACKUP_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
 export class PreparedSnapshotIndexService implements PreparedIndexHook {
 	private readonly queue: string[] = [];
-	private running?: { backupId: string; key: string };
+	private running?: { backupId: string; key: string; dropped?: boolean };
 	private ticking = false;
 	private closed = false;
 
@@ -72,6 +72,19 @@ export class PreparedSnapshotIndexService implements PreparedIndexHook {
 		}
 		this.queue.push(backupId);
 		this.emit('queued', backupId);
+	}
+
+	/**
+	 * A person stopped this preparation from the activity list (docs/BACKUP_PRIORITY.md):
+	 * it leaves the queue, and a stopped build is not queued again. A later backup queues
+	 * its own snapshot as usual.
+	 */
+	drop(backupId: string) {
+		const queued = this.queue.indexOf(backupId);
+		if (queued >= 0) this.queue.splice(queued, 1);
+		if (this.running?.backupId === backupId) this.running.dropped = true;
+		if (queued >= 0 || this.running?.backupId === backupId)
+			this.emit('dropped', backupId, 'stopped');
 	}
 
 	/** Queues the latest backup of each plan again, for example after a restart. */
@@ -115,7 +128,9 @@ export class PreparedSnapshotIndexService implements PreparedIndexHook {
 			void admission.result
 				.catch(() => 'failed' as const)
 				.then(outcome => {
+					const dropped = this.running?.backupId === backupId && this.running.dropped;
 					if (this.running?.backupId === backupId) this.running = undefined;
+					if (outcome === 'cancelled' && dropped) return;
 					if (outcome === 'cancelled') {
 						if (!this.closed && !this.queue.includes(backupId)) this.queue.unshift(backupId);
 						this.emit('requeued', backupId, 'preempted');

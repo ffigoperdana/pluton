@@ -28,6 +28,7 @@ import {
 	streamMinioVersion,
 } from '../utils/minioObjects/objectStream';
 import { planMetadataBatches, unitFiles } from '../utils/minioObjects/metadataBatches';
+import type { BackupPriority, BackupPriorityParticipant } from './BackupPriorityGuard';
 
 export const MINIO_OBJECT_LIMITS = Object.freeze({
 	dataDirectories: 8,
@@ -74,6 +75,8 @@ export type MinioObjectQuery = {
 	offset?: number;
 	limit?: number;
 	retry?: boolean;
+	/** Starts or keeps the list while a backup uses its storage server (docs/BACKUP_PRIORITY.md). */
+	runNow?: boolean;
 };
 
 export type MinioBucket = {
@@ -94,9 +97,17 @@ export type MinioDataDirectory = {
 export type MinioSnapshotReader = {
 	snapshotIndexStatus(
 		backupId: string,
-		retry?: boolean
+		retry?: boolean,
+		runNow?: boolean
 	): Promise<
-		| { status: 'indexing'; snapshotId: string; entries: number; elapsedMs: number }
+		| {
+				status: 'indexing';
+				snapshotId: string;
+				entries: number;
+				elapsedMs: number;
+				/** The index waits for a backup on its storage server. */
+				held?: boolean;
+		  }
 		| { status: 'ready'; snapshotId: string }
 	>;
 	withSnapshotIndex<T>(
@@ -112,7 +123,22 @@ export type MinioSnapshotReader = {
 	): Promise<T>;
 };
 
-type Phase = 'waiting' | 'metadata-restore' | 'parsing';
+type Phase = 'waiting' | 'backup-priority' | 'metadata-restore' | 'parsing';
+
+/** One bucket list being built, as the activity list shows it (docs/BACKUP_PRIORITY.md). */
+export type MinioObjectActivity = {
+	id: string;
+	backupId: string;
+	bucket: string;
+	state: 'running' | 'paused';
+	phase: Phase;
+	batch: number;
+	batches: number;
+	parsed: number;
+	metadataFiles: number;
+	startedAt: number;
+	runNow: boolean;
+};
 
 type Counts = {
 	objects: number;
@@ -144,9 +170,23 @@ type Entry = {
 	folderCounts?: Map<string, number>;
 	error?: AppError;
 	controller: AbortController;
+	/** Opaque ID for the activity list. */
+	id: string;
+	/** "Run now": a backup no longer pauses this list. */
+	runNow: boolean;
+	/** The restore attempt running now; aborting it pauses the list. */
+	attempt?: AbortController;
+	/** Set while a backup holds the list; `resume` continues with the next batch. */
+	paused?: { since: number; resume: () => void };
+	/** Kept across pauses: the first batch not yet read, and what the read batches hold. */
+	next: number;
+	rows: number;
+	lastId: number;
+	parsedBefore: number;
 };
 
 const CANCELLED = 'The MinIO object list was cancelled.';
+const PAUSED = 'The MinIO object list was paused for a backup.';
 
 type Row = {
 	id: number;
@@ -230,12 +270,13 @@ async function readSmallFile(files: ManagedSnapshotFiles, itemPath: string, limi
  * workspace and deleted once parsed; object content is streamed from the
  * snapshot and verified against its ETag.
  */
-export class MinioObjectService {
+export class MinioObjectService implements BackupPriorityParticipant {
 	private readonly entries = new Map<string, Entry>();
 	private readonly sources = new Map<string, { used: number; value: MinioDataDirectory[] }>();
 	private building?: string;
 	private downloads = 0;
 	private initialized?: Promise<void>;
+	private priority?: BackupPriority;
 
 	constructor(
 		private readonly snapshots: MinioSnapshotReader,
@@ -243,15 +284,26 @@ export class MinioObjectService {
 		private readonly limits = MINIO_OBJECT_LIMITS
 	) {}
 
+	/** Backups come first: lists wait and pause for them (docs/BACKUP_PRIORITY.md). */
+	setPriority(priority: BackupPriority) {
+		this.priority = priority;
+	}
+
 	/** MinIO data folders of a snapshot, or the index progress while it is prepared. */
-	async dataDirectories(backupId: string, retry = false, signal = new AbortController().signal) {
-		const state = await this.snapshots.snapshotIndexStatus(backupId, retry);
+	async dataDirectories(
+		backupId: string,
+		retry = false,
+		signal = new AbortController().signal,
+		runNow = false
+	) {
+		const state = await this.snapshots.snapshotIndexStatus(backupId, retry, runNow);
 		if (state.status === 'indexing')
 			return {
 				status: 'indexing' as const,
-				retryAfterMs: 2000,
+				retryAfterMs: state.held ? 5000 : 2000,
 				entries: state.entries,
 				elapsedMs: state.elapsedMs,
+				...(state.held ? { held: true as const } : {}),
 			};
 		return {
 			status: 'ready' as const,
@@ -260,7 +312,7 @@ export class MinioObjectService {
 	}
 
 	async page(backupId: string, query: MinioObjectQuery) {
-		const state = await this.snapshots.snapshotIndexStatus(backupId);
+		const state = await this.snapshots.snapshotIndexStatus(backupId, false, query.runNow);
 		const key = sha([backupId, state.snapshotId, query.dataDir, query.bucket]);
 		this.expire();
 		let entry = this.entries.get(key);
@@ -277,15 +329,29 @@ export class MinioObjectService {
 		if (state.status === 'indexing')
 			return {
 				status: 'indexing' as const,
-				retryAfterMs: 2000,
-				progress: this.progress(undefined, 'snapshot-index', state.entries, state.elapsedMs),
+				retryAfterMs: state.held ? 5000 : 2000,
+				progress: this.progress(
+					undefined,
+					state.held ? 'backup-priority' : 'snapshot-index',
+					state.entries,
+					state.elapsedMs
+				),
 			};
 		const bucket = await this.bucket(backupId, state.snapshotId, query);
 		if (entry?.status === 'failed' && query.retry) {
 			await this.discard(entry);
 			entry = undefined;
 		}
-		if (!entry) entry = this.start(key, backupId, query.dataDir, bucket);
+		if (!entry) {
+			// Not started while a backup uses its storage server; a later poll starts it.
+			if (!query.runNow && (await this.priority?.held(backupId)))
+				return {
+					status: 'indexing' as const,
+					retryAfterMs: 5000,
+					progress: this.progress(undefined, 'backup-priority'),
+				};
+			entry = this.start(key, backupId, query.dataDir, bucket, !!query.runNow);
+		} else if (query.runNow && entry.status === 'building') this.keepRunning(entry);
 		if (entry.status === 'failed') throw entry.error!;
 		if (entry.status === 'building' || !entry.db)
 			return { status: 'indexing' as const, retryAfterMs: 2000, progress: this.progress(entry) };
@@ -398,6 +464,59 @@ export class MinioObjectService {
 			return { cancelled: false };
 		entry.controller.abort();
 		return { cancelled: true };
+	}
+
+	/**
+	 * Pauses the list being built while a backup or replication transfer uses its
+	 * storage server, and resumes it once none does. A paused list keeps the batches
+	 * already read; only the batch being restored is restored again.
+	 */
+	async enforce(priority: BackupPriority) {
+		const entry = this.building ? this.entries.get(this.building) : undefined;
+		if (entry?.status !== 'building' || entry.runNow) return;
+		const held = await priority.held(entry.backupId);
+		if (held && entry.attempt && !entry.attempt.signal.aborted) {
+			entry.attempt.abort();
+			planLogger('minio-objects').info(
+				{ batch: entry.batch, batches: entry.batches },
+				'MinIO object catalog build paused for a backup.'
+			);
+		} else if (!held) entry.paused?.resume();
+	}
+
+	/** The list being built, for the activity list. */
+	activity(): MinioObjectActivity[] {
+		const entry = this.building ? this.entries.get(this.building) : undefined;
+		if (entry?.status !== 'building') return [];
+		return [
+			{
+				id: entry.id,
+				backupId: entry.backupId,
+				bucket: entry.bucket,
+				state: entry.paused ? 'paused' : 'running',
+				phase: entry.phase,
+				batch: entry.batch,
+				batches: entry.batches,
+				parsed: entry.parsed,
+				metadataFiles: entry.metadataFiles,
+				startedAt: entry.started,
+				runNow: entry.runNow,
+			},
+		];
+	}
+
+	/** Stops (`stop`) or keeps running despite backups (`run-now`) the list with this activity ID. */
+	act(id: string, action: 'stop' | 'run-now') {
+		const entry = this.building ? this.entries.get(this.building) : undefined;
+		if (entry?.status !== 'building' || entry.id !== id) return false;
+		if (action === 'stop') entry.controller.abort();
+		else this.keepRunning(entry);
+		return true;
+	}
+
+	private keepRunning(entry: Entry) {
+		entry.runNow = true;
+		entry.paused?.resume();
 	}
 
 	async close() {
@@ -527,7 +646,13 @@ export class MinioObjectService {
 		return this.initialized;
 	}
 
-	private start(key: string, backupId: string, dataDir: string, bucket: MinioBucket): Entry {
+	private start(
+		key: string,
+		backupId: string,
+		dataDir: string,
+		bucket: MinioBucket,
+		runNow = false
+	): Entry {
 		const entry: Entry = {
 			key,
 			backupId,
@@ -543,6 +668,12 @@ export class MinioObjectService {
 			started: Date.now(),
 			used: Date.now(),
 			controller: new AbortController(),
+			id: crypto.randomUUID(),
+			runNow,
+			next: 0,
+			rows: 0,
+			lastId: 0,
+			parsedBefore: 0,
 		};
 		if (this.building) return entry; // one build at a time; a later poll starts this one
 		this.entries.set(key, entry);
@@ -623,7 +754,6 @@ export class MinioObjectService {
 		const insert =
 			db.prepare(`INSERT INTO versions(key,objectPath,versionId,latest,deleteMarker,size,modified,etag,
 			contentType,parts,inline,compressed,versions,status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
-		let rows = 0;
 		const add = (
 			key: string,
 			objectPath: string,
@@ -631,7 +761,7 @@ export class MinioObjectService {
 			fallback?: MinioCatalogStatus
 		) => {
 			versions.forEach((version, index) => {
-				if (++rows > this.limits.maxVersions)
+				if (++entry.rows > this.limits.maxVersions)
 					throw new AppError(413, 'This bucket has too many object versions to list here.');
 				const status: MinioCatalogStatus =
 					fallback ??
@@ -655,123 +785,46 @@ export class MinioObjectService {
 			});
 		};
 
-		await this.snapshots.withSnapshotFiles(
-			backupId,
-			async files => {
-				const index = files.index;
-				const bucket = index.get(bucketPath);
-				if (bucket?.type !== 'dir') throw new NotFoundError('Bucket not found in this snapshot.');
-				const named = index.namedBelow(bucketPath, 'xl.meta');
-				if (named.other)
-					throw new AppError(
-						409,
-						'This bucket holds a folder named xl.meta, so its metadata cannot be selected safely.'
-					);
-				entry.metadataFiles = named.files;
-				entry.metadataBytes = named.bytes;
-				if (named.bytes > this.limits.metadataBytes)
-					throw new AppError(
-						413,
-						'The metadata of this bucket is too large to list here. Restore the bucket folder instead.'
-					);
-				const objectFolder = (file: string) => {
-					const folder = path.posix.dirname(file);
-					return { folder, key: objectKeyFromPath(folder.slice(bucketPath.length + 1)) };
-				};
-				if (process.platform === 'win32')
-					for (let after: string | undefined; ; ) {
-						const page = index.filesNamedBelow(bucketPath, 'xl.meta', after, 2048);
-						for (const file of page) assertManagedRestorePath(file.path);
-						if (page.length < 2048) break;
-						after = page[page.length - 1].path;
-					}
-
-				const cancelled = () => {
-					if (entry.controller.signal.aborted) throw new AppError(409, CANCELLED);
-				};
-				entry.phase = 'metadata-restore';
-				const batches = await planMetadataBatches(
-					index,
-					bucketPath,
-					named,
-					{
-						batchBytes: this.limits.metadataBatchBytes,
-						maxIncludes: this.limits.metadataBatchIncludes,
-					},
-					async () => {
-						cancelled();
-						await yieldNow();
-					}
+		// Rows of the batches read so far; a pause discards anything after them.
+		const settle = () => {
+			entry.lastId = (
+				db.prepare('SELECT coalesce(max(id), 0) AS n FROM versions').get() as { n: number }
+			).n;
+			entry.parsedBefore = entry.parsed;
+		};
+		const restore = (attempt: AbortController) =>
+			this.snapshots.withSnapshotFiles(
+				backupId,
+				async files => {
+					await this.readMetadata(entry, files, bucketPath, workspace, add, settle, attempt);
+				},
+				AbortSignal.any([entry.controller.signal, attempt.signal]),
+				{ restoreTimeoutMs: this.limits.restoreTimeoutMs, temporaryRoot: entry.directory }
+			);
+		for (;;) {
+			const attempt = new AbortController();
+			entry.attempt = attempt;
+			try {
+				await restore(attempt);
+				break;
+			} catch (error) {
+				if (entry.controller.signal.aborted || !attempt.signal.aborted) throw error;
+				// Paused for a backup (docs/BACKUP_PRIORITY.md): only the unfinished batch is lost.
+				db.prepare('DELETE FROM versions WHERE id > ?').run(entry.lastId);
+				entry.rows = (db.prepare('SELECT count(*) AS n FROM versions').get() as { n: number }).n;
+				entry.parsed = entry.parsedBefore;
+				await fs.rm(workspace, { recursive: true, force: true });
+				await fs.mkdir(workspace, { recursive: true, mode: 0o700 });
+				entry.phase = 'backup-priority';
+				await this.pause(entry);
+				planLogger('minio-objects').info(
+					{ batch: entry.next + 1, batches: entry.batches },
+					'MinIO object catalog build resumed.'
 				);
-				// Units never overlap and select every xl.meta once; refuse a plan that does not.
-				if (batches.reduce((sum, batch) => sum + batch.files, 0) !== named.files)
-					throw new AppError(503, 'The MinIO object list is unavailable. Retry.');
-				entry.batches = batches.length;
-				await this.assertFreeDisk(batches.reduce((max, batch) => Math.max(max, batch.bytes), 0));
-
-				for (const [number, batch] of batches.entries()) {
-					if (!batch.files) continue;
-					entry.batch = number + 1;
-					entry.phase = 'metadata-restore';
-					await this.assertFreeDisk(batch.bytes);
-					// Restic needs an empty target; nothing of the previous batch remains.
-					await fs.rm(workspace, { recursive: true, force: true });
-					await fs.mkdir(workspace, { recursive: true, mode: 0o700 });
-					// Restic counts restored folders too; every file is checked against the index below.
-					await files.restoreFiles(batch.includes, workspace);
-					cancelled();
-
-					entry.phase = 'parsing';
-					let read = 0;
-					for (const unit of batch.units)
-						for (const page of unitFiles(index, unit)) {
-							for (const file of page) {
-								const { folder, key } = objectFolder(file.path);
-								const local = resolvePathWithin(workspace, file.path.slice(1));
-								const stat = await fs.lstat(local).catch(() => undefined);
-								if (!stat?.isFile() || stat.size !== file.size)
-									throw new AppError(
-										422,
-										'Restoring the object metadata of this bucket was incomplete. Retry.'
-									);
-								if (file.size > this.limits.metadataFileBytes)
-									add(key, folder, [null], 'metadata-too-large');
-								else {
-									try {
-										const meta = parseXlMeta(await fs.readFile(local));
-										if (meta.versions.length) add(key, folder, meta.versions);
-									} catch (error) {
-										if (!(error instanceof XlMetaError)) throw error;
-										add(key, folder, [null], 'metadata-invalid');
-									}
-								}
-								// Inline object data lives in xl.meta; never keep it longer than parsing.
-								await fs.rm(local, { force: true });
-								entry.parsed++;
-								read++;
-							}
-							cancelled();
-							await yieldNow();
-						}
-					if (read !== batch.files)
-						throw new AppError(
-							422,
-							'Restoring the object metadata of this bucket was incomplete. Retry.'
-						);
-				}
-				for (let after: string | undefined; ; ) {
-					const page = index.filesNamedBelow(bucketPath, 'xl.json', after, 512);
-					for (const file of page) {
-						const { folder, key } = objectFolder(file.path);
-						if (!index.get(`${folder}/xl.meta`)) add(key, folder, [null], 'legacy-format');
-					}
-					if (page.length < 512) break;
-					after = page[page.length - 1].path;
-				}
-			},
-			entry.controller.signal,
-			{ restoreTimeoutMs: this.limits.restoreTimeoutMs, temporaryRoot: entry.directory }
-		);
+			} finally {
+				entry.attempt = undefined;
+			}
+		}
 		await fs.rm(workspace, { recursive: true, force: true });
 		db.exec(`COMMIT;
 			CREATE INDEX byKey ON versions(latest, key, modified DESC, id);
@@ -797,6 +850,164 @@ export class MinioObjectService {
 			{ ...entry.counts, batches: entry.batches, elapsedMs: Date.now() - entry.started },
 			'MinIO object catalog ready.'
 		);
+	}
+
+	/** Waits until nothing holds the list any more, "Run now", or a cancel (which rejects). */
+	private pause(entry: Entry) {
+		return new Promise<void>((resolve, reject) => {
+			const signal = entry.controller.signal;
+			const abort = () => reject(new AppError(409, CANCELLED));
+			signal.addEventListener('abort', abort, { once: true });
+			entry.paused = {
+				since: Date.now(),
+				resume: () => {
+					signal.removeEventListener('abort', abort);
+					entry.paused = undefined;
+					resolve();
+				},
+			};
+			if (signal.aborted) abort();
+		});
+	}
+
+	/**
+	 * Restores and reads the xl.meta of a bucket batch by batch, from the first batch
+	 * not yet read. Each finished batch is settled, so a pause loses at most one batch.
+	 */
+	private async readMetadata(
+		entry: Entry,
+		files: ManagedSnapshotFiles,
+		bucketPath: string,
+		workspace: string,
+		add: (
+			key: string,
+			objectPath: string,
+			versions: (XlVersion | null)[],
+			fallback?: MinioCatalogStatus
+		) => void,
+		settle: () => void,
+		attempt: AbortController
+	) {
+		const index = files.index;
+		const bucket = index.get(bucketPath);
+		if (bucket?.type !== 'dir') throw new NotFoundError('Bucket not found in this snapshot.');
+		const named = index.namedBelow(bucketPath, 'xl.meta');
+		if (named.other)
+			throw new AppError(
+				409,
+				'This bucket holds a folder named xl.meta, so its metadata cannot be selected safely.'
+			);
+		entry.metadataFiles = named.files;
+		entry.metadataBytes = named.bytes;
+		if (named.bytes > this.limits.metadataBytes)
+			throw new AppError(
+				413,
+				'The metadata of this bucket is too large to list here. Restore the bucket folder instead.'
+			);
+		const objectFolder = (file: string) => {
+			const folder = path.posix.dirname(file);
+			return { folder, key: objectKeyFromPath(folder.slice(bucketPath.length + 1)) };
+		};
+		if (process.platform === 'win32')
+			for (let after: string | undefined; ; ) {
+				const page = index.filesNamedBelow(bucketPath, 'xl.meta', after, 2048);
+				for (const file of page) assertManagedRestorePath(file.path);
+				if (page.length < 2048) break;
+				after = page[page.length - 1].path;
+			}
+
+		const cancelled = () => {
+			if (entry.controller.signal.aborted) throw new AppError(409, CANCELLED);
+			if (attempt.signal.aborted) throw new AppError(409, PAUSED);
+		};
+		entry.phase = 'metadata-restore';
+		const batches = await planMetadataBatches(
+			index,
+			bucketPath,
+			named,
+			{
+				batchBytes: this.limits.metadataBatchBytes,
+				maxIncludes: this.limits.metadataBatchIncludes,
+			},
+			async () => {
+				cancelled();
+				await yieldNow();
+			}
+		);
+		// Units never overlap and select every xl.meta once; refuse a plan that does not.
+		if (batches.reduce((sum, batch) => sum + batch.files, 0) !== named.files)
+			throw new AppError(503, 'The MinIO object list is unavailable. Retry.');
+		// A resumed list reads the same snapshot, so the plan is the one it started with.
+		if (entry.next && batches.length !== entry.batches)
+			throw new AppError(503, 'The MinIO object list is unavailable. Retry.');
+		entry.batches = batches.length;
+		await this.assertFreeDisk(batches.reduce((max, batch) => Math.max(max, batch.bytes), 0));
+
+		for (const [number, batch] of batches.entries()) {
+			if (number < entry.next) continue;
+			if (!batch.files) {
+				entry.next = number + 1;
+				continue;
+			}
+			entry.batch = number + 1;
+			entry.phase = 'metadata-restore';
+			await this.assertFreeDisk(batch.bytes);
+			// Restic needs an empty target; nothing of the previous batch remains.
+			await fs.rm(workspace, { recursive: true, force: true });
+			await fs.mkdir(workspace, { recursive: true, mode: 0o700 });
+			// Restic counts restored folders too; every file is checked against the index below.
+			await files.restoreFiles(batch.includes, workspace);
+			cancelled();
+
+			entry.phase = 'parsing';
+			let read = 0;
+			for (const unit of batch.units)
+				for (const page of unitFiles(index, unit)) {
+					for (const file of page) {
+						const { folder, key } = objectFolder(file.path);
+						const local = resolvePathWithin(workspace, file.path.slice(1));
+						const stat = await fs.lstat(local).catch(() => undefined);
+						if (!stat?.isFile() || stat.size !== file.size)
+							throw new AppError(
+								422,
+								'Restoring the object metadata of this bucket was incomplete. Retry.'
+							);
+						if (file.size > this.limits.metadataFileBytes)
+							add(key, folder, [null], 'metadata-too-large');
+						else {
+							try {
+								const meta = parseXlMeta(await fs.readFile(local));
+								if (meta.versions.length) add(key, folder, meta.versions);
+							} catch (error) {
+								if (!(error instanceof XlMetaError)) throw error;
+								add(key, folder, [null], 'metadata-invalid');
+							}
+						}
+						// Inline object data lives in xl.meta; never keep it longer than parsing.
+						await fs.rm(local, { force: true });
+						entry.parsed++;
+						read++;
+					}
+					cancelled();
+					await yieldNow();
+				}
+			if (read !== batch.files)
+				throw new AppError(
+					422,
+					'Restoring the object metadata of this bucket was incomplete. Retry.'
+				);
+			entry.next = number + 1;
+			settle();
+		}
+		for (let after: string | undefined; ; ) {
+			const page = index.filesNamedBelow(bucketPath, 'xl.json', after, 512);
+			for (const file of page) {
+				const { folder, key } = objectFolder(file.path);
+				if (!index.get(`${folder}/xl.meta`)) add(key, folder, [null], 'legacy-format');
+			}
+			if (page.length < 512) break;
+			after = page[page.length - 1].path;
+		}
 	}
 
 	/** Free disk for restoring `bytes` of metadata, plus the reserve. */

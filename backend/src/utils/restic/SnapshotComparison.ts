@@ -384,6 +384,18 @@ export class SnapshotComparisonCache {
 			}
 		})());
 	}
+	/** Comparisons being prepared, for the activity list (docs/BACKUP_PRIORITY.md). */
+	preparing() {
+		return [...this.jobs]
+			.filter(([, job]) => job.state === 'preparing')
+			.map(([key, job]) => ({
+				key,
+				currentBackupId: job.binding.currentBackupId,
+				previousBackupId: job.binding.previousBackupId,
+				processedEntries: job.index?.processedEntries || 0,
+				started: job.started,
+			}));
+	}
 	find(backupId: string) {
 		for (const [key, job] of this.jobs)
 			if (

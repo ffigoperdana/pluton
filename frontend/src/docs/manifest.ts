@@ -165,6 +165,7 @@ export const docCategories: DocCategory[] = [
          page("deployment/vm-logs", "Memeriksa layanan, resource, dan log"),
          page("operations", "Workflow operator harian"),
          page("operations/monitoring", "Memantau backup, storage, dan Agent"),
+         page("operations/backup-priority", "Backup didahulukan dan panel Activity", "unvalidated"),
          page("operations/disaster-recovery", "Runbook pemulihan bencana", "operator-setup"),
       ],
    },

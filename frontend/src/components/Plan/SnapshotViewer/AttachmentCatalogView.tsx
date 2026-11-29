@@ -27,6 +27,8 @@ export default function AttachmentCatalogView({ backupId }: { backupId: string }
    const [offset, setOffset] = useState(0);
    // Sent with exactly one request after Retry: polls must never restart a failed build.
    const retryNext = useRef(false);
+   // Set by Run now: every later request keeps the catalog running despite backups.
+   const [runNow, setRunNow] = useState(false);
    const [downloading, setDownloading] = useState<number | null>(null);
    const [downloadError, setDownloadError] = useState('');
 
@@ -44,6 +46,7 @@ export default function AttachmentCatalogView({ backupId }: { backupId: string }
       order,
       offset,
       limit: PAGE_SIZE,
+      ...(runNow ? { runNow: true } : {}),
    };
    const catalog = useQuery<AttachmentCatalogPage, Error>({
       queryKey: ['attachment-catalog', backupId, query],
@@ -109,6 +112,11 @@ export default function AttachmentCatalogView({ backupId }: { backupId: string }
             <div className={classes.state} aria-live="polite">
                <Icon type="loading" size={20} />
                <span>{page ? catalogProgressText(page.progress, formatBytes) : 'Preparing the attachment list…'}</span>
+               {page?.progress.phase === 'backup-priority' && !runNow && (
+                  <button type="button" className={review.secondaryButton} onClick={() => setRunNow(true)}>
+                     Run now
+                  </button>
+               )}
                {page && (
                   <span>
                      Names come from {page.pairing.database} in {page.pairing.databasePlanName || 'the database plan'} (backup{' '}

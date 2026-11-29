@@ -2,6 +2,12 @@
 
 Halaman ini merangkum fitur yang ada pada source saat panduan ditulis. Halaman ini bukan feed rilis live atau bukti bahwa source tersebut sudah terpasang di suatu server.
 
+## Backup didahulukan dan panel Activity
+
+Bacaan panjang dari repository kini memberi jalan untuk backup. Yang termasuk: daftar objek MinIO, katalog lampiran Odoo, index Browse, dan perbandingan snapshot. Selama backup atau replikasi berjalan ke server storage yang sama (SFTP dengan host dan port yang sama), bacaan baru menunggu dan bacaan yang sedang berjalan berhenti sementara. Setelah backup selesai, bacaan lanjut sendiri. Daftar MinIO lanjut dari batch yang terhenti, sedangkan katalog lampiran dan index Browse dibuat ulang. Sebelumnya, daftar bucket MinIO yang besar dapat membuat backup terjadwal plan lain gagal di pemeriksaan repository. **Run now** memulai bacaan yang sedang menunggu bila hasilnya dibutuhkan segera. Restore, download, export, dan Recovery Test tidak pernah menunggu.
+
+Tombol mengambang **Exports** kini bernama **Activity**. Tombol ini menampilkan proses server selain backup beserta progresnya. Proses bisa dihentikan dengan **Stop…** atau dijalankan sekarang dengan **Run now**. Replikasi yang berjalan juga ditampilkan, tanpa tombol. Export arsip tetap ada di panel yang sama. Lihat [Backup didahulukan dan panel Activity](/docs/operations/backup-priority).
+
 ## Semua folder MinIO dan pembatalan daftar
 
 Tab **MinIO objects** kini menampilkan semua folder pada level yang dibuka. Sebelumnya hanya 1.000 folder pertama yang tampil, sehingga pada bucket berisi ribuan folder, folder lainnya hanya bisa ditemukan lewat pencarian. Folder dan objek kini berada dalam satu daftar berhalaman (folder lebih dulu), dan keterangan di bawah tabel menyebut jumlah folder dan objeknya.

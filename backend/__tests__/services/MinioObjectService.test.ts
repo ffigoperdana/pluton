@@ -845,5 +845,155 @@ describe('MinioObjectService', () => {
 				(await fsp.readdir(path.join(root, 'catalogs'))).length ? undefined : true
 			);
 		});
+
+		describe('backups come first (docs/BACKUP_PRIORITY.md)', () => {
+			let held: boolean;
+			const priority = { held: jest.fn(async (..._backupIds: string[]) => held) };
+			beforeEach(() => {
+				held = false;
+				priority.held.mockClear();
+			});
+			/** Blocks restore `call` until the session is aborted, like a running Restic restore. */
+			const blockRestore = (call: number) => {
+				snapshots.beforeRestore = number =>
+					number === call
+						? new Promise((_resolve, reject) =>
+								snapshots.signal!.addEventListener('abort', () =>
+									reject(Object.assign(new Error('restic was stopped'), { code: 'cancelled' }))
+								)
+							)
+						: undefined;
+			};
+			const pausedAtSecondBatch = async () => {
+				await reset(baseEntries(), batched({ metadataBatchIncludes: 3 }));
+				service.setPriority(priority);
+				held = false;
+				blockRestore(2);
+				expect((await service.page('backup-01', bucket('example-bucket'))).status).toBe('indexing');
+				await until(async () => (snapshots.restores.length === 2 ? true : undefined));
+				held = true;
+				await service.enforce(priority);
+				return until(async () => {
+					const page = await service.page('backup-01', bucket('example-bucket'));
+					return page.status === 'indexing' && page.progress.phase === 'backup-priority'
+						? page.progress
+						: undefined;
+				});
+			};
+
+			it('does not start a list while a backup holds its storage server; Run now starts it', async () => {
+				service.setPriority(priority);
+				held = true;
+				const page = await service.page('backup-01', bucket('example-bucket'));
+				expect(page).toMatchObject({
+					status: 'indexing',
+					retryAfterMs: 5000,
+					progress: { phase: 'backup-priority', batch: 0 },
+				});
+				expect(priority.held).toHaveBeenCalledWith('backup-01');
+				expect(snapshots.restores).toEqual([]);
+				expect(service.activity()).toEqual([]);
+				// Run now starts it, and a backup no longer pauses it.
+				await service.page('backup-01', bucket('example-bucket', { runNow: true }));
+				expect(service.activity()).toMatchObject([{ bucket: 'example-bucket', runNow: true }]);
+				await service.enforce(priority);
+				expect((await ready(bucket('example-bucket'))).counts.objects).toBe(11);
+				expect(snapshots.restores).toHaveLength(1);
+			});
+
+			it('pauses at a batch for a backup, keeps the batches read and resumes once it ends', async () => {
+				const whole = await everything('example-bucket');
+				const progress = await pausedAtSecondBatch();
+				expect(progress.batch).toBe(2);
+				expect(progress.batches).toBeGreaterThan(2);
+				const [activity] = service.activity();
+				expect(activity).toMatchObject({
+					backupId: 'backup-01',
+					bucket: 'example-bucket',
+					state: 'paused',
+					phase: 'backup-priority',
+					runNow: false,
+				});
+				expect(activity.id).toMatch(/^[0-9a-f-]{36}$/);
+				// While held, polls and ticks never restart it.
+				await service.enforce(priority);
+				await service.page('backup-01', bucket('example-bucket'));
+				expect(snapshots.restores).toHaveLength(2);
+				// Nothing of the stopped batch stays in the workspace.
+				const [catalog] = await fsp.readdir(path.join(root, 'catalogs'));
+				expect(await fsp.readdir(path.join(root, 'catalogs', catalog, 'metadata'))).toEqual([]);
+
+				held = false;
+				snapshots.beforeRestore = undefined;
+				await service.enforce(priority);
+				expect(await everything('example-bucket')).toEqual(whole);
+				// Only the paused batch was restored again; the first one was kept.
+				const batches = progress.batches!;
+				expect(snapshots.restores).toHaveLength(batches + 1);
+				expect(snapshots.restores[2]).toEqual(snapshots.restores[1]);
+				expect(snapshots.restores.slice(2)).not.toContainEqual(snapshots.restores[0]);
+			});
+
+			it('lets a paused list run now, or stops it, from the activity list', async () => {
+				await pausedAtSecondBatch();
+				const [paused] = service.activity();
+				expect(service.act('another-id', 'run-now')).toBe(false);
+				snapshots.beforeRestore = undefined;
+				expect(service.act(paused.id, 'run-now')).toBe(true);
+				// Still held, but Run now keeps it running.
+				await service.enforce(priority);
+				expect((await ready(bucket('example-bucket'))).counts.objects).toBe(11);
+				expect(service.activity()).toEqual([]);
+
+				await pausedAtSecondBatch();
+				const [again] = service.activity();
+				expect(service.act(again.id, 'stop')).toBe(true);
+				await expect(ready(bucket('example-bucket'))).rejects.toMatchObject({
+					statusCode: 409,
+					message: 'The MinIO object list was cancelled.',
+				});
+				await until(async () =>
+					(await fsp.readdir(path.join(root, 'catalogs'))).length ? undefined : true
+				);
+				expect(service.act(again.id, 'stop')).toBe(false);
+			}, 30_000);
+
+			it('pauses for a backup when asked through the data folders and object list with Run now', async () => {
+				await reset(baseEntries(), batched({ metadataBatchIncludes: 3 }));
+				service.setPriority(priority);
+				held = true;
+				// A held snapshot index is reported as waiting for the backup, not as indexing.
+				const index = jest
+					.spyOn(snapshots, 'snapshotIndexStatus')
+					.mockResolvedValueOnce({
+						status: 'indexing',
+						snapshotId: SNAPSHOT,
+						entries: 0,
+						elapsedMs: 0,
+						held: true,
+					})
+					.mockResolvedValueOnce({
+						status: 'indexing',
+						snapshotId: SNAPSHOT,
+						entries: 0,
+						elapsedMs: 0,
+						held: true,
+					});
+				expect(await service.dataDirectories('backup-01', false, undefined, true)).toEqual({
+					status: 'indexing',
+					retryAfterMs: 5000,
+					entries: 0,
+					elapsedMs: 0,
+					held: true,
+				});
+				expect(index).toHaveBeenLastCalledWith('backup-01', false, true);
+				expect(await service.page('backup-01', bucket('example-bucket'))).toMatchObject({
+					status: 'indexing',
+					progress: { phase: 'backup-priority' },
+				});
+				expect(index).toHaveBeenLastCalledWith('backup-01', false, undefined);
+				expect(snapshots.restores).toEqual([]);
+			});
+		});
 	});
 });

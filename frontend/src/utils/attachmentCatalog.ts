@@ -10,6 +10,8 @@ export type AttachmentCatalogQuery = {
    offset: number;
    limit: number;
    retry?: boolean;
+   /** Starts or keeps the catalog while a backup uses its storage server. */
+   runNow?: boolean;
 };
 
 export type AttachmentCatalogPairing = {
@@ -50,7 +52,8 @@ export type AttachmentCatalogPage =
         retryAfterMs: number;
         pairing: AttachmentCatalogPairing;
         progress: {
-           phase: 'waiting' | 'database-dump' | 'filestore-index' | 'matching';
+           /** `backup-priority`: waiting for, or paused by, a backup on the same storage server. */
+           phase: 'waiting' | 'backup-priority' | 'database-dump' | 'filestore-index' | 'matching';
            dumpBytes: number;
            dumpTotal: number;
            attachments: number;
@@ -124,7 +127,7 @@ export function parseAttachmentCatalogPage(data: any, query: AttachmentCatalogQu
       count(page.retryAfterMs) &&
       page.retryAfterMs > 0 &&
       page.retryAfterMs <= 60_000 &&
-      ['waiting', 'database-dump', 'filestore-index', 'matching'].includes(progress?.phase) &&
+      ['waiting', 'backup-priority', 'database-dump', 'filestore-index', 'matching'].includes(progress?.phase) &&
       ['dumpBytes', 'dumpTotal', 'attachments', 'matched', 'elapsedMs'].every((key) => count(progress[key]))
    )
       return page;
@@ -155,6 +158,7 @@ export function attachmentCatalogUrl(api: string, backupId: string, query: Attac
    if (query.sort) params.set('sort', query.sort);
    if (query.order) params.set('order', query.order);
    if (query.retry) params.set('retry', 'true');
+   if (query.runNow) params.set('runNow', 'true');
    return `${api}/backups/${encodeURIComponent(backupId)}/attachments?${params}`;
 }
 

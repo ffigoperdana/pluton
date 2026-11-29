@@ -12,8 +12,9 @@ const index = createDocsIndex(
 );
 test('all required categories and representative routes have original Bahasa Indonesia articles', () => {
    assert.equal(docCategories.length, 15);
-   // 98 articles plus database-backup/odoo-attachments, restore/agent-host and restore/minio-objects.
-   assert.equal(index.length, 101);
+   // 98 articles plus database-backup/odoo-attachments, restore/agent-host, restore/minio-objects
+   // and operations/backup-priority.
+   assert.equal(index.length, 102);
    assert.equal(new Set(index.map((a) => a.slug)).size, index.length);
    // Source-built images need no Git metadata; a checkout must not silently omit
    // a public article because a credential-file ignore pattern matches its name.

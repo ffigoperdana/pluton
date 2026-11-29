@@ -258,7 +258,12 @@ describe('Backup Routes', () => {
 			const ready = await request(app).get('/api/backups/backup-01/minio?retry=true');
 			expect(ready.status).toBe(200);
 			expect(ready.headers['cache-control']).toBe('private, no-store');
-			expect(mockBackupService.minioDataDirectories).toHaveBeenLastCalledWith('backup-01', true, expect.any(AbortSignal));
+			expect(mockBackupService.minioDataDirectories).toHaveBeenLastCalledWith('backup-01', true, expect.any(AbortSignal), undefined);
+			// Run now (docs/BACKUP_PRIORITY.md) starts the snapshot index while a backup runs.
+			mockBackupService.minioDataDirectories.mockResolvedValueOnce({ status: 'ready', dataDirs: [] } as any);
+			expect((await request(app).get('/api/backups/backup-01/minio?runNow=true')).status).toBe(200);
+			expect(mockBackupService.minioDataDirectories).toHaveBeenLastCalledWith('backup-01', false, expect.any(AbortSignal), true);
+			expect((await request(app).get('/api/backups/backup-01/minio?runNow=yes')).status).toBe(400);
 			expect((await request(app).get('/api/backups/backup-01/minio?path=%2F')).status).toBe(400);
 		});
 		it('passes a validated object query', async () => {

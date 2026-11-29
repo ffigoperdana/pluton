@@ -200,3 +200,106 @@ test('pages through all folders of a level, then its objects', async () => {
       await view.cleanup();
    }
 });
+
+const progress = (phase: string, batch?: number) => ({
+   success: true,
+   result: {
+      status: 'indexing',
+      retryAfterMs: 20,
+      progress: {
+         phase,
+         metadataFiles: 348_834,
+         metadataBytes: 3_610_000,
+         parsed: 0,
+         ...(batch ? { batch, batches: 9 } : {}),
+         indexedEntries: 0,
+         elapsedMs: 5,
+      },
+   },
+});
+
+test('a list held for a backup offers Run now, and every later request asks to run now', async () => {
+   const view = await render((url) => ({
+      status: 202,
+      body: url.searchParams.get('runNow') === 'true' ? progress('metadata-restore', 2) : progress('backup-priority', 2),
+   }));
+   try {
+      await view.until(() => view.text().includes('Listing continues with batch 2 of 9 once it ends.'), 'paused progress');
+      assert.match(view.text(), /Backups come first: this list waits while a backup or replication uses the same storage server\./);
+      assert.equal(
+         view.gets().some((call) => call.url.searchParams.has('runNow')),
+         false,
+      );
+      // Cancel asks first and hides Run now meanwhile.
+      await view.click('Cancel');
+      assert.doesNotMatch(view.text(), /Run now/);
+      await view.click('Keep listing');
+
+      const before = view.gets().length;
+      await view.click('Run now');
+      await view.until(() => view.text().includes('batch 2 of 9: 348,834 xl.meta files'), 'running progress');
+      const after = view.gets().slice(before);
+      assert.ok(after.length > 0);
+      for (const call of after) {
+         assert.equal(call.url.pathname, '/api/backups/backup-01/minio/objects');
+         assert.equal(call.url.searchParams.get('runNow'), 'true');
+         assert.equal(call.url.searchParams.get('bucket'), 'example-bucket');
+      }
+      assert.doesNotMatch(view.text(), /Run now|Backups come first/);
+      // Later requests for the same bucket keep asking to run now, so a later backup does not pause the list again.
+      const requests = view.gets().length;
+      const versions = document.querySelector<HTMLSelectElement>('select[aria-label="Versions"]')!;
+      await act(async () => {
+         versions.value = 'all';
+         versions.dispatchEvent(new window.Event('change', { bubbles: true }));
+      });
+      await view.until(() => view.gets().some((call, index) => index >= requests && call.url.searchParams.get('versions') === 'all'), 'all versions');
+      assert.ok(
+         view
+            .gets()
+            .slice(requests)
+            .every((call) => call.url.searchParams.get('runNow') === 'true'),
+      );
+      assert.equal(
+         view.calls.some((call) => call.method === 'POST'),
+         false,
+      );
+   } finally {
+      await view.cleanup();
+   }
+});
+
+test('a list waiting for a backup before it starts also offers Run now', async () => {
+   const view = await render(() => ({ status: 202, body: progress('backup-priority') }));
+   try {
+      await view.until(() => view.text().includes('Waiting for a backup or replication on the same storage server to finish…'), 'waiting');
+      await view.click('Run now');
+      await view.until(() => view.gets().some((call) => call.url.searchParams.get('runNow') === 'true'), 'run-now request');
+   } finally {
+      await view.cleanup();
+   }
+});
+
+for (const [phase, shown] of [
+   ['waiting', 'Waiting for another bucket list to finish…'],
+   ['metadata-restore', 'Restoring the object metadata, batch 1 of 9'],
+   ['parsing', 'Reading object metadata: 0 of 348,834'],
+   ['snapshot-index', 'Indexing the snapshot'],
+])
+   test(`Run now is not offered while the list is in the ${phase} phase`, async () => {
+      const view = await render(() => ({ status: 202, body: progress(phase, phase === 'metadata-restore' ? 1 : undefined) }));
+      try {
+         await view.until(() => view.text().includes(shown), phase);
+         assert.doesNotMatch(view.text(), /Run now|Backups come first/);
+         assert.equal(
+            [...document.querySelectorAll('button')].some((button) => button.textContent === 'Run now'),
+            false,
+         );
+         assert.equal(
+            view.gets().some((call) => call.url.searchParams.has('runNow')),
+            false,
+         );
+      } finally {
+         await view.cleanup();
+      }
+   });

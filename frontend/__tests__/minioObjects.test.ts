@@ -5,6 +5,7 @@ import {
    MinioObjectError,
    cancelMinioObjects,
    downloadMinioObject,
+   fetchMinioDataDirectories,
    fetchMinioObjects,
    minioDataDirectoriesUrl,
    minioObjectDownloadUrl,
@@ -172,6 +173,59 @@ test('builds request URLs with only the options that are set', () => {
    );
 });
 
+test('accepts a list held for a backup on the same storage server and refuses unknown phases', () => {
+   const indexing = { status: 'indexing', retryAfterMs: 2000, entries: 0, elapsedMs: 5 };
+   const held = { ...indexing, held: true };
+   assert.deepEqual(parseMinioDataDirectories({ result: held }), held);
+   for (const broken of [false, 'true', 1, null])
+      assert.throws(() => parseMinioDataDirectories({ result: { ...indexing, held: broken } }), MinioObjectError);
+
+   const request = { ...query, prefix: 'dokumen/' };
+   const progress = { metadataFiles: 0, metadataBytes: 0, parsed: 0, indexedEntries: 0, elapsedMs: 0 };
+   const waiting = { status: 'indexing', retryAfterMs: 5000, progress: { ...progress, phase: 'backup-priority' } };
+   assert.deepEqual(parseMinioObjectPage({ result: waiting }, request), waiting);
+   const paused = { ...waiting, progress: { ...progress, metadataFiles: 11, phase: 'backup-priority', batch: 3, batches: 9 } };
+   assert.deepEqual(parseMinioObjectPage({ result: paused }, request), paused);
+   for (const phase of ['backup', 'priority', 'Backup-Priority', 'held', '', undefined])
+      assert.throws(() => parseMinioObjectPage({ result: { ...waiting, progress: { ...progress, phase } } }, request), MinioObjectError);
+});
+
+test('asks to run now only when the person chose it', async () => {
+   assert.equal(minioDataDirectoriesUrl(api, 'backup-01', false, true), `${api}/backups/backup-01/minio?runNow=true`);
+   assert.equal(minioDataDirectoriesUrl(api, 'backup-01', true, true), `${api}/backups/backup-01/minio?retry=true&runNow=true`);
+   assert.equal(minioDataDirectoriesUrl(api, 'backup-01', true, false), `${api}/backups/backup-01/minio?retry=true`);
+   assert.equal(minioDataDirectoriesUrl(api, 'backup-01', false, false), `${api}/backups/backup-01/minio`);
+   const params = (value: MinioObjectQuery) => new URL(minioObjectsUrl(api, 'backup-01', value)).searchParams;
+   assert.equal(params({ ...query, runNow: true }).get('runNow'), 'true');
+   assert.equal(params({ ...query, runNow: true, retry: true }).get('retry'), 'true');
+   assert.equal(params(query).has('runNow'), false);
+   assert.equal(params({ ...query, runNow: false }).has('runNow'), false);
+
+   const old = globalThis.fetch;
+   const urls: string[] = [];
+   globalThis.fetch = async (input) => {
+      urls.push(String(input));
+      return new Response(
+         JSON.stringify({ success: true, result: { status: 'indexing', retryAfterMs: 2000, entries: 0, elapsedMs: 0, held: true } }),
+      );
+   };
+   try {
+      assert.deepEqual(await fetchMinioDataDirectories(api, 'backup-01', false, undefined, true), {
+         status: 'indexing',
+         retryAfterMs: 2000,
+         entries: 0,
+         elapsedMs: 0,
+         held: true,
+      });
+      await fetchMinioDataDirectories(api, 'backup-01');
+      await fetchMinioObjects(api, 'backup-01', { ...query, runNow: true }).catch(() => undefined);
+      assert.deepEqual(urls.slice(0, 2), [`${api}/backups/backup-01/minio?runNow=true`, `${api}/backups/backup-01/minio`]);
+      assert.equal(new URL(urls[2]).searchParams.get('runNow'), 'true');
+   } finally {
+      globalThis.fetch = old;
+   }
+});
+
 test('passes server refusals through with their status', async () => {
    const old = globalThis.fetch;
    globalThis.fetch = async () =>
@@ -258,6 +312,20 @@ test('labels statuses, storage, progress, data folders and paths', () => {
    );
    assert.match(minioProgressText({ ...progress, phase: 'parsing' }, bytes), /4 of 11/);
    assert.match(minioProgressText({ ...progress, phase: 'waiting' }, bytes), /Waiting/);
+   // Backups come first: waiting before the list starts, or paused between metadata batches.
+   assert.equal(
+      minioProgressText({ ...progress, phase: 'backup-priority' }, bytes),
+      'Waiting for a backup or replication on the same storage server to finish…',
+   );
+   assert.equal(
+      minioProgressText({ ...progress, phase: 'backup-priority', batch: 0, batches: 0 }, bytes),
+      'Waiting for a backup or replication on the same storage server to finish…',
+   );
+   assert.equal(
+      minioProgressText({ ...progress, phase: 'backup-priority', batch: 3, batches: 9 }, bytes),
+      'Paused while a backup or replication uses the same storage server. Listing continues with batch 3 of 9 once it ends.',
+   );
+   assert.match(minioProgressText({ ...progress, phase: 'backup-priority', batch: 3 }, bytes), /continues with batch 3 once it ends\.$/);
    assert.equal(minioDataDirectoryProblem({ format: 'xl-single', drives: 1, supported: true }), null);
    assert.match(minioDataDirectoryProblem({ format: 'xl', drives: 4, supported: false })!, /4 drives/);
    assert.match(minioDataDirectoryProblem({ format: 'fs', drives: 0, supported: false })!, /Files view/);

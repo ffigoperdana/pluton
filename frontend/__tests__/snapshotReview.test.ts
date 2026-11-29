@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { snapshotRequest, snapshotChangeLabel, comparisonFailureMessage } from '../src/utils/snapshotReview.ts';
+import { BackupPriorityWait, snapshotRequest, snapshotChangeLabel, comparisonFailureMessage } from '../src/utils/snapshotReview.ts';
 const require = createRequire(new URL('../package.json', import.meta.url)),
    backendRequire = createRequire(new URL('../../backend/package.json', import.meta.url));
 const React = require('react'),
@@ -331,6 +331,100 @@ test('SQL snapshot Details shows the exact failed pair and explicit retry; GET r
       assert.equal(posts, 1);
       assert.equal((ui.client.getQueryData(['snapshot-comparison', 'backup-01']) as any).state, 'failed');
       assert(!ui.dom.window.document.body.textContent?.includes('Detailed changes'));
+   } finally {
+      await ui.close();
+   }
+});
+
+test('a comparison held for a backup throws BackupPriorityWait; other refusals keep their messages', async () => {
+   const original = globalThis.fetch;
+   try {
+      globalThis.fetch = async () => Response.json({ success: false, code: 'backup-priority', error: 'private-provider-body' }, { status: 409 });
+      await assert.rejects(
+         snapshotRequest('https://example.internal/api', 'backup-01', 'comparison', undefined, 'POST', { retry: true }),
+         (error) => {
+            assert.ok(error instanceof BackupPriorityWait);
+            assert.match(error.message, /Backups come first/);
+            assert(!error.message.includes('private-provider-body'));
+            return true;
+         },
+      );
+      // The code is honoured on any refusal, but never turns a success into one.
+      globalThis.fetch = async () => Response.json({ success: false, code: 'backup-priority' }, { status: 429 });
+      await assert.rejects(snapshotRequest('https://example.internal/api', 'backup-01', 'comparison'), BackupPriorityWait);
+      globalThis.fetch = async () => Response.json({ success: true, code: 'backup-priority', result: { state: 'preparing' } });
+      assert.deepEqual(await snapshotRequest('https://example.internal/api', 'backup-01', 'comparison'), { state: 'preparing' });
+
+      const refusals: [Response, RegExp][] = [
+         [Response.json({ success: false, code: 'other' }, { status: 409 }), /Snapshot review unavailable/],
+         [Response.json({ success: false, code: 'Backup-Priority' }, { status: 409 }), /Snapshot review unavailable/],
+         [Response.json({ success: false, failureDetail: 'previous-snapshot-unavailable' }, { status: 409 }), /previous snapshot/],
+         [Response.json({ success: false }, { status: 429 }), /busy/],
+         [new Response('{"code":"backup-priority"}', { status: 409, headers: { 'Content-Type': 'text/html' } }), /Snapshot review is unavailable/],
+      ];
+      for (const [response, pattern] of refusals) {
+         globalThis.fetch = async () => response;
+         await assert.rejects(snapshotRequest('https://example.internal/api', 'backup-01', 'comparison'), (error) => {
+            assert.ok(error instanceof Error);
+            assert.equal(error instanceof BackupPriorityWait, false);
+            assert.match(error.message, pattern);
+            return true;
+         });
+      }
+   } finally {
+      globalThis.fetch = original;
+   }
+});
+
+test('Run now posts a comparison that backups do not hold; start and cancel are unchanged', async () => {
+   const hook = await backendRequire('esbuild').build({
+      entryPoints: [fileURLToPath(new URL('../src/hooks/useSnapshotComparison.ts', import.meta.url))],
+      bundle: true,
+      platform: 'node',
+      format: 'cjs',
+      write: false,
+      external: ['react', '@tanstack/react-query'],
+      plugins: [
+         {
+            name: 'comparison-hook',
+            setup(build: any) {
+               build.onLoad({ filter: /[\\/]utils[\\/]constants\.ts$/ }, () => ({
+                  contents: 'export const API_URL="https://example.internal/api";',
+                  loader: 'js',
+               }));
+            },
+         },
+      ],
+   });
+   const exports = { exports: {} as any };
+   new Function('require', 'module', 'exports', hook.outputFiles[0].text)(require, exports, exports.exports);
+   const { useSnapshotComparison } = exports.exports;
+   const requests: { url: string; method: string; body: unknown }[] = [];
+   let review: any;
+   const Probe = () => {
+      review = useSnapshotComparison('backup-01', false);
+      return null;
+   };
+   const ui = await mount(React.createElement(Probe), async (input: any, options: any) => {
+      const body = options.body === undefined ? undefined : JSON.parse(options.body);
+      requests.push({ url: String(input), method: options.method, body });
+      if (options.method === 'POST' && !body.runNow) return Response.json({ success: false, code: 'backup-priority' }, { status: 409 });
+      return Response.json({ success: true, result: { state: options.method === 'DELETE' ? 'missing' : 'preparing' } });
+   });
+   try {
+      await act(async () => review.action.mutate('start'));
+      await ui.until(() => review.action.isError);
+      assert.equal(review.action.error.constructor.name, 'BackupPriorityWait');
+      await act(async () => review.action.mutate('run-now'));
+      await ui.until(() => review.action.isSuccess);
+      assert.equal(ui.client.getQueryData(['snapshot-comparison', 'backup-01']).state, 'preparing');
+      await act(async () => review.action.mutate('cancel'));
+      await ui.until(() => review.action.isSuccess && requests.length === 3);
+      assert.deepEqual(requests, [
+         { url: 'https://example.internal/api/backups/backup-01/comparison', method: 'POST', body: { retry: true } },
+         { url: 'https://example.internal/api/backups/backup-01/comparison', method: 'POST', body: { retry: true, runNow: true } },
+         { url: 'https://example.internal/api/backups/backup-01/comparison', method: 'DELETE', body: {} },
+      ]);
    } finally {
       await ui.close();
    }

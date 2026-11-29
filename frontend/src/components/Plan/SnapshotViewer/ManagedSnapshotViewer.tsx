@@ -22,7 +22,7 @@ import type { SnapshotViewerProps } from './SnapshotViewer';
 import classes from '../../common/SnapshotBrowser/SnapshotBrowser.module.scss';
 import reviewClasses from './SnapshotReview.module.scss';
 import { useSnapshotComparison } from '../../../hooks/useSnapshotComparison';
-import { comparisonFailureMessage, snapshotRequest, type ChangeFilter } from '../../../utils/snapshotReview';
+import { BackupPriorityWait, comparisonFailureMessage, snapshotRequest, type ChangeFilter } from '../../../utils/snapshotReview';
 
 const consumeRetry = (request: { current: boolean }) => {
    const retry = request.current;
@@ -113,6 +113,8 @@ function ManagedViewer({
    };
    const content = useRef<HTMLDivElement>(null);
    const retryIndex = useRef(false);
+   // Rides on one request: the server then keeps the index running despite backups.
+   const runNowIndex = useRef(false);
    const [treeReady, setTreeReady] = useState(false);
    const [showFolders, setShowFolders] = useState(false);
    const [height, setHeight] = useState(520);
@@ -161,9 +163,10 @@ function ManagedViewer({
    }, [search, debouncedSearch]);
    const query = useQuery({
       queryKey: ['managed-snapshot-page', backup.id, directory, debouncedSearch, offset, sort, order, comparisonReady, change],
-      meta: { retryIndex },
+      meta: { retryIndex, runNowIndex },
       queryFn: async ({ signal, meta }) => {
          const retry = consumeRetry(meta!.retryIndex as { current: boolean });
+         const runNow = consumeRetry(meta!.runNowIndex as { current: boolean });
          if (comparisonReady) {
             const params = new URLSearchParams({
                view: 'files',
@@ -187,7 +190,16 @@ function ManagedViewer({
          const result = await fetchManagedSnapshotPage(
             API_URL,
             backup.id,
-            { path: directory, search: debouncedSearch, offset, limit: 200, sort, order, ...(retry ? { retry: true } : {}) },
+            {
+               path: directory,
+               search: debouncedSearch,
+               offset,
+               limit: 200,
+               sort,
+               order,
+               ...(retry ? { retry: true } : {}),
+               ...(runNow ? { runNow: true } : {}),
+            },
             signal,
          );
          if (result.status === 'ready') setTreeReady(true);
@@ -237,7 +249,7 @@ function ManagedViewer({
                {comparisonFailureMessage(review.query.data)}
             </p>
          )}
-         {(review.query.isError || review.action.isError) && (
+         {(review.query.isError || (review.action.isError && !(review.action.error instanceof BackupPriorityWait))) && (
             <p role="alert" className={`${reviewClasses.alert} ${reviewClasses.inset}`}>
                {review.action.error?.message || review.query.error?.message}
             </p>
@@ -349,7 +361,16 @@ function ManagedViewer({
                      ))}
                   </select>
                </label>
-               {(review.query.isError || review.action.isError) && <span role="alert">Comparison unavailable. Ordinary browsing is available.</span>}
+               {review.action.error instanceof BackupPriorityWait ? (
+                  <span role="status">
+                     {review.action.error.message}{' '}
+                     <button type="button" disabled={review.action.isPending} onClick={() => review.action.mutate('run-now')}>
+                        Run now
+                     </button>
+                  </span>
+               ) : (
+                  (review.query.isError || review.action.isError) && <span role="alert">Comparison unavailable. Ordinary browsing is available.</span>
+               )}
                {change === 'deleted' && comparisonReady && (
                   <div className={reviewClasses.historicalNote}>
                      <strong>Historical results from the previous snapshot. Restore is unavailable here.</strong>
@@ -393,8 +414,28 @@ function ManagedViewer({
                ) : !page ? (
                   <div className={classes.loadingState} role="status">
                      <Icon type="loading" size={24} />
-                     <p>{query.data?.status === 'indexing' ? 'Indexing snapshot metadata…' : 'Loading snapshot metadata…'}</p>
-                     {query.data?.status === 'indexing' && (
+                     <p>
+                        {query.data?.status === 'indexing' && query.data.held
+                           ? 'Waiting for a backup or replication on the same storage server to finish…'
+                           : query.data?.status === 'indexing'
+                             ? 'Indexing snapshot metadata…'
+                             : 'Loading snapshot metadata…'}
+                     </p>
+                     {query.data?.status === 'indexing' && query.data.held && (
+                        <>
+                           <small>Backups come first: indexing starts once the storage server is free.</small>
+                           <button
+                              type="button"
+                              onClick={() => {
+                                 runNowIndex.current = true;
+                                 void query.refetch();
+                              }}
+                           >
+                              Run now
+                           </button>
+                        </>
+                     )}
+                     {query.data?.status === 'indexing' && !query.data.held && (
                         <small>
                            {(query.data as { indexedEntries?: number })?.indexedEntries?.toLocaleString() || '0'} entries indexed ·{' '}
                            {Math.floor(((query.data as { elapsedMs?: number })?.elapsedMs || elapsed * 1000) / 1000)}s elapsed

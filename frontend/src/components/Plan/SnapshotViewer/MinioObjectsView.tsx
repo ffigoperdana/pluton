@@ -42,8 +42,11 @@ export default function MinioObjectsView({ backupId, dataDirs }: { backupId: str
    const [confirmCancel, setConfirmCancel] = useState(false);
    const [cancelling, setCancelling] = useState(false);
    const [cancelError, setCancelError] = useState('');
+   // The bucket a person chose to list now, while a backup uses its storage server.
+   const [runNowSource, setRunNowSource] = useState<string | null>(null);
    const source = `${dataDir?.path || ''}\0${bucket}`;
    const stopped = cancelled === source;
+   const runNow = runNowSource === source;
 
    useEffect(() => {
       const timer = setTimeout(() => setDebounced(search.trim()), 300);
@@ -66,6 +69,7 @@ export default function MinioObjectsView({ backupId, dataDirs }: { backupId: str
       order,
       offset,
       limit: PAGE_SIZE,
+      ...(runNow ? { runNow: true } : {}),
    };
    const objects = useQuery<MinioObjectPage, Error>({
       // The retry flag rides on exactly one request, so it is deliberately not part of the key.
@@ -224,9 +228,18 @@ export default function MinioObjectsView({ backupId, dataDirs }: { backupId: str
          <>
             <Icon type="loading" size={20} />
             <span>{page ? minioProgressText(page.progress, formatBytes) : 'Preparing the object list…'}</span>
-            <span>The first list of a bucket restores its xl.meta files to the server; later views open at once.</span>
+            <span>
+               {page?.progress.phase === 'backup-priority'
+                  ? 'Backups come first: this list waits while a backup or replication uses the same storage server.'
+                  : 'The first list of a bucket restores its xl.meta files to the server; later views open at once.'}
+            </span>
             {page && page.progress.phase !== 'snapshot-index' && (
                <div className={classes.actions}>
+                  {page.progress.phase === 'backup-priority' && !runNow && !confirmCancel && (
+                     <button type="button" className={review.secondaryButton} onClick={() => setRunNowSource(source)}>
+                        Run now
+                     </button>
+                  )}
                   {confirmCancel ? (
                      <>
                         <span>Stop listing this bucket? The metadata restored so far is discarded.</span>

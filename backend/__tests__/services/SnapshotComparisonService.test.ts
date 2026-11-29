@@ -196,6 +196,50 @@ describe('immutable authenticated managed comparison pairs', () => {
 		expect(session.archive).not.toHaveBeenCalled();
 		expect(session.restore).not.toHaveBeenCalled();
 	});
+	test('a new comparison waits while a backup uses the storage server of either snapshot; Run now starts it', async () => {
+		// docs/BACKUP_PRIORITY.md
+		const held = jest.fn(async (..._backupIds: string[]) => true);
+		service.setPriority({ held });
+		await expect(service.comparison('current', 'start')).rejects.toMatchObject({
+			statusCode: 409,
+			code: 'backup-priority',
+		});
+		expect(held).toHaveBeenCalledWith('current', 'old');
+		expect(session.diff).not.toHaveBeenCalled();
+		// Status and pages never wait.
+		expect((await service.comparison('current', 'status')).state).toBe('missing');
+		await service.comparison('current', 'start', {}, false, undefined, true);
+		const deadline = Date.now() + 10000;
+		let result: any;
+		do {
+			result = await service.comparison('current', 'status');
+			if (Date.now() > deadline) throw new Error('Comparison did not settle.');
+			await new Promise<void>(r => setImmediate(r));
+		} while (result.state === 'preparing');
+		expect(result.state).toBe('ready');
+		expect(service.activity().filter(item => item.kind === 'snapshot-comparison')).toEqual([]);
+	});
+	test('lists a comparison being prepared and stops it from the activity list', async () => {
+		let release!: () => void;
+		const gate = new Promise<void>(resolve => (release = resolve));
+		session.diff = jest.fn(async () => gate);
+		await service.comparison('current', 'start');
+		let item: any;
+		for (let i = 0; i < 400 && !item; i++) {
+			item = service.activity().find(value => value.kind === 'snapshot-comparison');
+			if (!item) await new Promise(resolve => setTimeout(resolve, 5));
+		}
+		expect(item).toMatchObject({ backupId: 'current', previousBackupId: 'old' });
+		expect(item.id).toMatch(/^[a-f0-9]{32}$/);
+		expect(JSON.stringify(item)).not.toMatch(/[a-f0-9]{64}/);
+		await expect(service.act(item.id, 'run-now')).rejects.toMatchObject({ statusCode: 409 });
+		await expect(service.act(item.id, 'stop')).resolves.toBe(true);
+		release();
+		expect(['cancelled', 'failed', 'missing']).toContain(
+			(await service.comparison('current', 'status')).state
+		);
+		await expect(service.act('f'.repeat(32), 'stop')).resolves.toBe(false);
+	});
 	test('preparing-409 is precise when an unproven extra root remains; explicit retry revalidates rather than bypassing', async () => {
 		snapshots.get(newId).paths.push('/etc/foreign');
 		const failed = await done();

@@ -52,6 +52,12 @@ export type ComparisonStatus = {
    previousSnapshotId?: string;
    summary?: { added: number; modified: number; unchanged: number; deleted: number; addedLogicalBytes: number; removedLogicalBytes: number };
 };
+/** The server holds a new comparison while a backup uses the storage server; Run now starts it anyway. */
+export class BackupPriorityWait extends Error {
+   constructor() {
+      super('A backup or replication is using the same storage server. Backups come first: compare once it ends, or run the comparison now.');
+   }
+}
 export async function snapshotRequest<T>(
    api: string,
    backupId: string,
@@ -91,6 +97,7 @@ export async function snapshotRequest<T>(
       reader?.releaseLock();
    }
    const data = JSON.parse(text);
+   if (!response.ok && data?.code === 'backup-priority') throw new BackupPriorityWait();
    if (!response.ok || data.success !== true) {
       const diagnostic = comparisonFailureMessage({ state: 'unavailable', failureDetail: data.failureDetail, failureCategory: data.failureCategory });
       throw new Error(

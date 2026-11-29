@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createRequire } from 'node:module';
-import { activityEntry, activityFetch } from './downloadActivityFixture.mjs';
+import { activityEntry, activityFetch, serverActivityFetch } from './downloadActivityFixture.mjs';
 import fs from 'node:fs';
 import { downloadBytes, downloadDuration, downloadStep, uploadPercent } from '../src/utils/downloadProgress.ts';
 
@@ -85,7 +85,7 @@ async function harness(t: any, backupId: string, fetcher: typeof fetch, raw = fa
          value:
             key === 'fetch'
                ? raw
-                  ? fetcher
+                  ? serverActivityFetch(fetcher)
                   : activityFetch(fetcher, backupId)
                : key === 'IS_REACT_ACT_ENVIRONMENT'
                  ? true
@@ -399,11 +399,12 @@ test('app tracker survives route modal unmount, discovers multiple modes, and op
    await ui.reliable();
    await ui.navigate();
    assert.equal(ui.document.querySelector('section[aria-label="Reliable Download progress"]'), null);
-   assert(ui.find('Exports · 2 active'));
+   // The floating button is now Activity: server work plus the exports of this session owner.
+   assert(ui.find('Activity · 2 running'));
    const before = reads;
    await ui.tick(2000);
    assert(reads > before);
-   await ui.click('Exports · 2 active');
+   await ui.click('Activity · 2 running');
    assert.match(ui.text(), /Browser file transfers are separate/);
    assert.match(ui.text(), /Cleanup pending/);
    const detail = [...ui.document.querySelectorAll('li button')].find((button) =>

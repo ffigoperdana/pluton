@@ -144,6 +144,14 @@ The plan's primary repository is read, as for Browse.
    never restarts it. A list still waiting for another build holds nothing on
    the server; Browse stops polling it. The answer is `{ cancelled: false }`
    when nothing was being built for that bucket.
+
+   **Backups come first** ([BACKUP_PRIORITY.md](BACKUP_PRIORITY.md)). While a
+   backup or replication transfer uses the storage server of the snapshot, a
+   new list is not started (phase `backup-priority`), and a list being built is
+   paused: its restore is stopped, the rows of finished batches are kept, and it
+   continues with the stopped batch once nothing holds it. `runNow=true` starts
+   or keeps a list regardless. The list being built is also shown, and can be
+   stopped, through `GET /api/activity`.
 3. **Download** (`GET|HEAD /api/backups/:id/minio/objects/:objectId/download`).
    `HEAD` answers from the catalog. `GET` reads that object's `xl.meta` again
    (exact `restic dump`), requires the version to be unchanged from the catalog,

@@ -34,6 +34,30 @@
       margin-block: 4px;
    }
 }
+.heading {
+   margin-block: 16px 4px;
+   font-size: 1rem;
+}
+.activity {
+   padding: 12px;
+   border: 1px solid var(--line-color, #777);
+   border-radius: 8px;
+   overflow-wrap: anywhere;
+}
+.list .actions {
+   display: flex;
+   flex-wrap: wrap;
+   align-items: center;
+   gap: 8px;
+   margin-top: 8px;
+   button {
+      width: auto;
+      padding: 6px 12px;
+   }
+   span {
+      margin-block: 0;
+   }
+}
 @media (max-width: 640px) {
    .floating {
       bottom: max(72px, env(safe-area-inset-bottom));

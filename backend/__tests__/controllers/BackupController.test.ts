@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { BackupController } from '../../src/controllers/BackupController';
 import { BackupService } from '../../src/services/BackupServices';
 import { SnapshotIndexError } from '../../src/utils/restic/ManagedSnapshotIndex';
+import { BackupPriorityError } from '../../src/services/BackupPriorityGuard';
 
 jest.mock('../../src/services/BackupServices');
 
@@ -161,6 +162,73 @@ describe('BackupController', () => {
 			);
 			mockRequest.query = { ...source, offset: '4000001' };
 			await backupController.getMinioObjects(mockRequest as Request, mockResponse as Response);
+			expect(mockStatus).toHaveBeenLastCalledWith(400);
+		});
+	});
+	describe('backups come first (docs/BACKUP_PRIORITY.md)', () => {
+		const source = { dataDir: '/srv/example-app/minio', bucket: 'example-bucket' };
+		it('passes Run now to Browse pages, object lists and attachment catalogs', async () => {
+			mockRequest.params = { id: 'backup-01' };
+			mockBackupService.getSnapshotPage.mockResolvedValue({
+				status: 'indexing',
+				retryAfterMs: 5000,
+			} as any);
+			mockRequest.query = { runNow: 'true' };
+			await backupController.getSnapshotPage(mockRequest as Request, mockResponse as Response);
+			expect(mockBackupService.getSnapshotPage).toHaveBeenCalledWith(
+				'backup-01',
+				{ runNow: true },
+				expect.anything()
+			);
+			mockBackupService.minioObjectPage.mockResolvedValue({ status: 'indexing' } as any);
+			mockRequest.query = { ...source, runNow: 'true' };
+			await backupController.getMinioObjects(mockRequest as Request, mockResponse as Response);
+			expect(mockBackupService.minioObjectPage).toHaveBeenCalledWith(
+				'backup-01',
+				expect.objectContaining({ runNow: true })
+			);
+			mockBackupService.attachmentCatalogPage.mockResolvedValue({ status: 'indexing' } as any);
+			mockRequest.query = { runNow: 'false' };
+			await backupController.getAttachmentCatalog(mockRequest as Request, mockResponse as Response);
+			expect(mockBackupService.attachmentCatalogPage).toHaveBeenCalledWith('backup-01', {
+				runNow: false,
+			});
+		});
+		it.each(['yes', '1', ''])('refuses runNow=%j', async value => {
+			mockRequest.params = { id: 'backup-01' };
+			mockRequest.query = { runNow: value };
+			await backupController.getSnapshotPage(mockRequest as Request, mockResponse as Response);
+			expect(mockStatus).toHaveBeenLastCalledWith(400);
+			mockRequest.query = { ...source, runNow: value };
+			await backupController.getMinioObjects(mockRequest as Request, mockResponse as Response);
+			expect(mockStatus).toHaveBeenLastCalledWith(400);
+			expect(mockBackupService.getSnapshotPage).not.toHaveBeenCalled();
+			expect(mockBackupService.minioObjectPage).not.toHaveBeenCalled();
+		});
+		it('starts a comparison with Run now, and reports a held one with its code', async () => {
+			mockRequest.params = { id: 'backup-01' };
+			mockRequest.method = 'POST';
+			mockRequest.query = {};
+			mockRequest.body = { retry: true, runNow: true };
+			mockBackupService.snapshotComparison.mockResolvedValue({ state: 'preparing' } as any);
+			await backupController.snapshotComparison(mockRequest as Request, mockResponse as Response);
+			expect(mockBackupService.snapshotComparison).toHaveBeenCalledWith(
+				'backup-01',
+				'start',
+				{},
+				true,
+				expect.anything(),
+				true
+			);
+			mockBackupService.snapshotComparison.mockRejectedValue(new BackupPriorityError());
+			mockRequest.body = {};
+			await backupController.snapshotComparison(mockRequest as Request, mockResponse as Response);
+			expect(mockStatus).toHaveBeenLastCalledWith(409);
+			expect(mockJson).toHaveBeenLastCalledWith(
+				expect.objectContaining({ success: false, code: 'backup-priority' })
+			);
+			mockRequest.body = { runNow: 'true' };
+			await backupController.snapshotComparison(mockRequest as Request, mockResponse as Response);
 			expect(mockStatus).toHaveBeenLastCalledWith(400);
 		});
 	});

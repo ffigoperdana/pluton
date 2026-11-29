@@ -27,6 +27,12 @@ Menyiapkan daftar bucket besar memakan waktu dan membebani server repository (mi
 
 Daftar yang dibatalkan tidak dilanjutkan otomatis, juga setelah Browse dibuka lagi: tab menampilkan pesan pembatalan. Klik **List again** atau **Retry** untuk memulainya lagi dari awal. Daftar yang masih menunggu daftar lain selesai (_Waiting for another bucket list to finish_) juga dapat dibatalkan. Daftar itu tidak akan dimulai.
 
+Daftar yang sedang disiapkan juga tampil di panel **Activity** (tombol di kanan bawah), sehingga bisa dihentikan dari halaman mana pun.
+
+## Saat backup berjalan
+
+Backup didahulukan. Selama backup atau replikasi berjalan ke server storage yang sama, daftar baru belum dimulai dan tab menampilkan _Waiting for a backup or replication on the same storage server to finish_. Daftar yang sedang disiapkan berhenti sementara: batch yang sudah selesai disimpan, dan daftar lanjut dari batch yang terhenti setelah backup selesai, walaupun Browse sudah ditutup. Klik **Run now** bila daftar dibutuhkan segera. Lihat [Backup didahulukan dan panel Activity](/docs/operations/backup-priority).
+
 ## Mengunduh objek
 
 1. Pada baris objek berstatus **Available**, klik ikon download.
