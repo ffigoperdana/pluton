@@ -23,13 +23,15 @@ Jika hasilnya dibutuhkan segera, klik **Run now** pada pesan menunggu. Proses it
 
 ## Panel Activity
 
-Tombol mengambang di kanan bawah (sebelumnya **Exports**) sekarang bernama **Activity**. Tombol ini menampilkan jumlah proses yang berjalan, dan _waiting for backup_ bila ada yang sedang menunggu. Isi panel:
+Tombol mengambang di kanan bawah (sebelumnya **Exports**) sekarang bernama **Activity**. Tombol ini menampilkan jumlah proses yang berjalan, dan _waiting for backup_ bila ada yang sedang menunggu. Export yang sudah selesai, gagal, atau kedaluwarsa tidak ikut dihitung. Bila tidak ada yang berjalan, tombol hanya bertuliskan **Activity**.
 
-- **Server work**: daftar MinIO, katalog lampiran, index Browse, perbandingan snapshot, dan replikasi yang sedang berjalan. Setiap baris menampilkan plan, backup, lama berjalan, dan progres.
+Bagian atas panel merangkum jumlah proses yang berjalan, yang menunggu backup, dan export yang sedang disiapkan. Setiap daftar menampilkan 5 kartu per halaman; bila lebih, gunakan **Previous** dan **Next** di bawah daftar, sehingga panel tidak memanjang walaupun prosesnya banyak. Isi panel:
+
+- **Server work**: daftar MinIO, katalog lampiran, index Browse, perbandingan snapshot, dan replikasi yang sedang berjalan. Setiap kartu menampilkan status (_Running_ atau _Waiting for backup_), plan, backup, lama berjalan, dan progres.
   - **Stop…** menghentikan proses setelah konfirmasi. Progres yang sudah ada dibuang. Daftar atau index yang dihentikan tidak dimulai lagi sampai **Retry** diklik.
   - **Run now** muncul pada proses yang sedang menunggu backup.
   - Replikasi hanya ditampilkan, tanpa tombol, karena replikasi diperlakukan seperti backup.
   - Index yang sedang ditunggu download atau restore tidak bisa dihentikan.
-- **Exports**: export arsip di latar belakang, sama seperti sebelumnya.
+- **Exports**: export arsip di latar belakang. Yang tampil langsung hanya export yang sedang disiapkan, menunggu pembersihan, atau siap diunduh, dari yang terbaru. Export yang gagal, dibatalkan, atau kedaluwarsa dilipat di **Show earlier exports**. Riwayat ini tidak perlu dihapus manual: server menyimpan paling banyak 64 export dan membuang yang terlama yang sudah selesai saat export baru dimulai.
 
 Backup sendiri tidak tampil di panel ini. Lihat riwayat backup di halaman plan.
