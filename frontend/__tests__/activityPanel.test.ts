@@ -93,14 +93,14 @@ const held = {
 type Call = { url: URL; method: string };
 type Answer = { status: number; body: unknown } | Promise<{ status: number; body: unknown }>;
 
-async function render(answer: (url: URL, method: string) => Answer) {
+async function render(answer: (url: URL, method: string) => Answer, jobs: unknown[] = []) {
    const dom = new JSDOM('<div id="root"></div>', { url: 'https://example.internal/' });
    const globals = ['window', 'document', 'HTMLElement', 'IS_REACT_ACT_ENVIRONMENT', 'fetch', '__exportActivity'];
    const previous = globals.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
    const calls: Call[] = [];
    let refreshes = 0;
    const exportActivity = {
-      jobs: [],
+      jobs,
       error: undefined,
       checking: false,
       manager: {
@@ -143,7 +143,8 @@ async function render(answer: (url: URL, method: string) => Answer) {
       assert.ok(value, `activity ${label}`);
       return value;
    };
-   const labels = (scope: Element) => [...scope.querySelectorAll('button')].map((button) => button.textContent);
+   // Some shared icons carry a whitespace text node, so a label is the trimmed text.
+   const labels = (scope: Element) => [...scope.querySelectorAll('button')].map((button) => button.textContent?.trim());
    const press = async (button: HTMLButtonElement | undefined, label: string) => {
       assert.ok(button, `button ${label}`);
       assert.equal(button.disabled, false, `${label} is enabled`);
@@ -161,7 +162,7 @@ async function render(answer: (url: URL, method: string) => Answer) {
       gets: () => calls.filter((call) => call.method === 'GET'),
       click: (scope: Element, label: string) =>
          press(
-            [...scope.querySelectorAll<HTMLButtonElement>('button')].find((button) => button.textContent === label),
+            [...scope.querySelectorAll<HTMLButtonElement>('button')].find((button) => button.textContent?.trim() === label),
             label,
          ),
       open: () => press(trigger(), 'Activity'),
@@ -228,7 +229,9 @@ test('opening lists each activity with its plan, progress and only the actions i
       assert.ok(view.text().includes('Server work'));
 
       const minio = view.entry('MinIO object list');
-      assert.equal(minio.querySelector('strong')!.textContent, 'MinIO object list · example-bucket · waiting for backup');
+      assert.equal(minio.querySelector('strong')!.textContent, 'MinIO object list · example-bucket');
+      assert.match(minio.textContent!, /Waiting for backup/);
+      assert.doesNotMatch(minio.textContent!, /Running/);
       assert.match(minio.textContent!, /Example app · backup backup-01 · 2 min/);
       assert.match(minio.textContent!, /Paused at batch 2 of 9/);
       assert.deepEqual(view.labels(minio), ['Run now', 'Stop…']);
@@ -236,6 +239,8 @@ test('opening lists each activity with its plan, progress and only the actions i
       // Run now is offered only to paused work.
       const browse = view.entry('Browse index');
       assert.equal(browse.querySelector('strong')!.textContent, 'Browse index');
+      assert.match(browse.textContent!, /Running/);
+      assert.doesNotMatch(browse.textContent!, /Waiting for backup/);
       assert.match(browse.textContent!, /Example database · backup backup-02 · 1 h 3 min/);
       assert.match(browse.textContent!, /120,000 entries indexed/);
       assert.deepEqual(view.labels(browse), ['Stop…']);
@@ -249,7 +254,11 @@ test('opening lists each activity with its plan, progress and only the actions i
       assert.deepEqual(view.labels(mirror), []);
 
       const catalog = view.entry('Attachment list');
-      assert.match(catalog.querySelector('strong')!.textContent!, /waiting for backup$/);
+      assert.equal(catalog.querySelector('strong')!.textContent, 'Attachment list');
+      assert.match(catalog.textContent!, /Waiting for backup/);
+      // The summary counts paused work apart from running work.
+      assert.match(view.text(), /2 running on the server/);
+      assert.match(view.text(), /2 waiting for backup/);
       assert.deepEqual(view.labels(catalog), []);
       assert.equal(view.posts().length, 0);
    } finally {
@@ -322,6 +331,7 @@ test('Run now lets a paused read continue', async () => {
       );
       const minio = view.entry('MinIO object list');
       assert.equal(minio.querySelector('strong')!.textContent, 'MinIO object list · example-bucket');
+      assert.doesNotMatch(minio.textContent!, /Waiting for backup/);
       assert.match(minio.textContent!, /Run now: backups do not pause this\./);
       assert.deepEqual(view.labels(minio), ['Stop…']);
       await view.until(() => view.trigger().textContent === 'Activity · 1 running', 'not waiting any more');
@@ -358,6 +368,157 @@ test('a refused action and an unavailable list show the server message', async (
       await view.open();
       await view.until(() => view.text().includes('Server activity could not be verified. Retry shortly.'), 'unverified list');
       assert.doesNotMatch(view.text(), /Example\napp/);
+   } finally {
+      await view.cleanup();
+   }
+});
+
+test('finished exports never count as running and stay folded under earlier exports', async () => {
+   const hour = 3_600_000;
+   const job = (id: string, state: string, createdAt: number, extra: Record<string, unknown> = {}) => ({
+      backupId: `backup-${id}`,
+      planId: 'plan-01',
+      job: { id: `job-${id}`, mode: 'full', state, createdAt, totalBytes: 124 * 1024 ** 2, cleanupPending: false, ...extra },
+   });
+   const now = Date.now();
+   const jobs = [
+      job('failed', 'failed', now - 30 * hour),
+      job('expired', 'expired', now - 20 * hour),
+      job('stale', 'ready', now - 10 * hour, { expiresAt: now - hour }),
+      job('ready', 'ready', now - 2 * hour, { expiresAt: now + hour }),
+   ];
+   const view = await render(() => list([]), jobs);
+   try {
+      // The old button read "Activity · 4" for history alone.
+      await view.until(() => view.gets().length === 1, 'first list');
+      assert.equal(view.trigger().textContent, 'Activity');
+      await view.open();
+      await view.until(() => view.text().includes('Nothing is running on the server.'), 'empty list');
+      assert.match(view.text(), /0 exports in progress/);
+
+      const shown = () => [...view.body().querySelectorAll('li strong')].length;
+      assert.equal(shown(), 1);
+      assert.match(view.text(), /Backup backup-ready/);
+      assert.match(view.text(), /Ready — server archive verified/);
+      assert.doesNotMatch(view.text(), /backup-failed|backup-expired|backup-stale/);
+
+      await view.click(view.body(), 'Show earlier exports (3)');
+      assert.equal(shown(), 4);
+      const order = [...view.body().querySelectorAll('li button')].map((button) => button.textContent!.match(/Backup (backup-\w+)/)![1]);
+      // Newest first, the current export above the history.
+      assert.deepEqual(order, ['backup-ready', 'backup-stale', 'backup-expired', 'backup-failed']);
+      assert.match(view.text(), /Failed/);
+      assert.match(view.text(), /Expired/);
+      assert.match(view.text(), /keeps at most 64/);
+
+      await view.click(view.body(), 'Hide earlier exports');
+      assert.equal(shown(), 1);
+      assert.equal(view.posts().length, 0);
+   } finally {
+      await view.cleanup();
+   }
+});
+
+test('a running export and one waiting for cleanup count as running and stay in view', async () => {
+   const now = Date.now();
+   const jobs = [
+      {
+         backupId: 'backup-up',
+         planId: 'plan-01',
+         job: { id: 'job-up', mode: 'regular-files', state: 'uploading', createdAt: now - 60_000, cleanupPending: false },
+      },
+      {
+         backupId: 'backup-clean',
+         planId: 'plan-01',
+         job: { id: 'job-clean', mode: 'full', state: 'failed', createdAt: now - 120_000, cleanupPending: true },
+      },
+   ];
+   const view = await render(() => list([]), jobs);
+   try {
+      await view.until(() => view.trigger().textContent === 'Activity · 2 running', 'button text');
+      await view.open();
+      await view.until(() => view.text().includes('Nothing is running on the server.'), 'empty list');
+      assert.match(view.text(), /2 exports in progress/);
+      assert.match(view.text(), /Regular files only/);
+      assert.match(view.text(), /Uploading/);
+      assert.match(view.text(), /Cleanup pending/);
+      assert.doesNotMatch(view.text(), /Show earlier exports/);
+   } finally {
+      await view.cleanup();
+   }
+});
+
+test('a long list of server work pages five at a time and keeps a valid page when it shrinks', async () => {
+   const many = (count: number) =>
+      Array.from({ length: count }, (_, index) => ({
+         ...indexing,
+         id: `recovery:index-${String(index + 1).padStart(2, '0')}`,
+         label: `Browse index ${index + 1}`,
+         backupId: `backup-${index + 1}`,
+      }));
+   let items: unknown[] = many(23);
+   const view = await render(() => list(items));
+   try {
+      await view.until(() => view.trigger().textContent === 'Activity · 23 running', 'button text');
+      await view.open();
+      const pager = () => view.body().querySelector('nav[aria-label="Server work pages"]');
+      const cards = () => [...view.body().querySelectorAll('li strong')].map((value) => value.textContent);
+      const button = (label: string) => [...pager()!.querySelectorAll<HTMLButtonElement>('button')].find((value) => value.textContent === label)!;
+      await view.until(() => !!pager(), 'pager');
+      // The summary still counts every activity.
+      assert.match(view.text(), /23 running on the server/);
+      assert.deepEqual(cards(), ['Browse index 1', 'Browse index 2', 'Browse index 3', 'Browse index 4', 'Browse index 5']);
+      assert.match(pager()!.textContent!, /1–5 of 23/);
+      assert.match(pager()!.textContent!, /Page 1 of 5/);
+      assert.equal(button('Previous').disabled, true);
+
+      await view.click(pager()!, 'Next');
+      assert.deepEqual([cards()[0], cards().length], ['Browse index 6', 5]);
+      await view.click(pager()!, 'Previous');
+      assert.equal(cards()[0], 'Browse index 1');
+      for (let page = 1; page < 5; page++) await view.click(pager()!, 'Next');
+      assert.deepEqual(cards(), ['Browse index 21', 'Browse index 22', 'Browse index 23']);
+      assert.match(pager()!.textContent!, /21–23 of 23/);
+      assert.equal(button('Next').disabled, true);
+
+      // Work finishes while the last page is open: the list shows what is left, without a pager.
+      items = many(4);
+      // Pressing the floating button again asks the server now instead of waiting for the next poll.
+      await view.open();
+      await view.until(() => cards().length === 4 && !pager(), 'shrunk list');
+      assert.equal(cards()[0], 'Browse index 1');
+      assert.equal(view.posts().length, 0);
+   } finally {
+      await view.cleanup();
+   }
+});
+
+test('earlier exports page five at a time', async () => {
+   const now = Date.now();
+   const jobs = Array.from({ length: 25 }, (_, index) => ({
+      backupId: `backup-old${String(index + 1).padStart(2, '0')}`,
+      planId: 'plan-01',
+      job: { id: `job-old${index + 1}`, mode: 'full', state: 'failed', createdAt: now - (index + 1) * 60_000, cleanupPending: false },
+   }));
+   const view = await render(() => list([]), jobs);
+   try {
+      await view.open();
+      await view.until(() => view.text().includes('Nothing is running on the server.'), 'empty list');
+      assert.equal(view.body().querySelector('nav[aria-label="Export pages"]'), null);
+      await view.click(view.body(), 'Show earlier exports (25)');
+      const pager = () => view.body().querySelector('nav[aria-label="Earlier export pages"]')!;
+      assert.equal(view.body().querySelectorAll('li').length, 5);
+      assert.match(pager().textContent!, /1–5 of 25/);
+      for (let page = 1; page < 5; page++) await view.click(pager(), 'Next');
+      assert.equal(view.body().querySelectorAll('li').length, 5);
+      assert.match(view.text(), /Backup backup-old21/);
+      assert.doesNotMatch(view.text(), /Backup backup-old20/);
+      assert.match(pager().textContent!, /21–25 of 25/);
+      assert.match(pager().textContent!, /Page 5 of 5/);
+      // Folding the list and opening it again keeps the page.
+      await view.click(view.body(), 'Hide earlier exports');
+      await view.click(view.body(), 'Show earlier exports (25)');
+      assert.match(pager().textContent!, /Page 5 of 5/);
    } finally {
       await view.cleanup();
    }

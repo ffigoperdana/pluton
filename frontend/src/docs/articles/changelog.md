@@ -2,6 +2,10 @@
 
 Halaman ini merangkum fitur yang ada pada source saat panduan ditulis. Halaman ini bukan feed rilis live atau bukti bahwa source tersebut sudah terpasang di suatu server.
 
+## Tampilan panel Activity
+
+Panel **Activity** kini punya ringkasan di bagian atas (berjalan, menunggu backup, export yang disiapkan) dan menampilkan tiap proses sebagai kartu dengan ikon dan label status. Tombol **Activity** tidak lagi menghitung export lama: sebelumnya tombol bertuliskan misalnya _Activity · 3_ padahal ketiganya export yang sudah gagal atau kedaluwarsa. Export yang gagal, dibatalkan, atau kedaluwarsa kini dilipat di **Show earlier exports**, sedangkan export yang berjalan atau siap diunduh tetap tampil di atas. Setiap daftar berhalaman, 5 kartu per halaman, sehingga panel tidak perlu digulir panjang saat prosesnya banyak. Lihat [Backup didahulukan dan panel Activity](/docs/operations/backup-priority).
+
 ## Backup didahulukan dan panel Activity
 
 Bacaan panjang dari repository kini memberi jalan untuk backup. Yang termasuk: daftar objek MinIO, katalog lampiran Odoo, index Browse, dan perbandingan snapshot. Selama backup atau replikasi berjalan ke server storage yang sama (SFTP dengan host dan port yang sama), bacaan baru menunggu dan bacaan yang sedang berjalan berhenti sementara. Setelah backup selesai, bacaan lanjut sendiri. Daftar MinIO lanjut dari batch yang terhenti, sedangkan katalog lampiran dan index Browse dibuat ulang. Sebelumnya, daftar bucket MinIO yang besar dapat membuat backup terjadwal plan lain gagal di pemeriksaan repository. **Run now** memulai bacaan yang sedang menunggu bila hasilnya dibutuhkan segera. Restore, download, export, dan Recovery Test tidak pernah menunggu.
