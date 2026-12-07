@@ -329,8 +329,9 @@ export class ManagedReplicationService implements ManagedReplicationCompletionHo
 			if (!job) continue;
 			const startedAt = Date.now();
 			const controller = new AbortController();
-			// A first copy of a large plan runs for hours. A stuck command stops through the progress
-			// watchdog (`stalled`); this only bounds a job that keeps moving, since there is one slot.
+			// A first copy of a large plan runs for days. A stuck command stops through the progress
+			// watchdog (`stalled`); this only ends the turn of a job that keeps moving, since there is
+			// one slot. Such a job is queued again below and continues where Restic's index left off.
 			const timer = setTimeout(() => controller.abort('timeout'), REPLICATION_PROGRESS.limitMs);
 			timer.unref();
 			this.active.set(job.id, controller);
@@ -415,6 +416,28 @@ export class ManagedReplicationService implements ManagedReplicationCompletionHo
 						? 'timeout'
 						: failure;
 				const destination = await this.jobs.getDestination(job.destinationFingerprint);
+				// The turn ended while the copy was still moving and every child is known to have
+				// stopped: queue the same job again instead of failing it.
+				if (
+					code === 'timeout' &&
+					controller.signal.reason === 'timeout' &&
+					destination?.initState === 'ready' &&
+					job.attempts < REPLICATION_PROGRESS.turns &&
+					(await this.jobs.requeue(job.id, token))
+				) {
+					serverLogger?.info(
+						{
+							event: 'managed_replication_job_requeued',
+							...this.jobLogFields(job),
+							step:
+								(error instanceof ManagedReplicationError ? error.detail?.step : undefined) ??
+								'unrecorded',
+							durationMs: Date.now() - startedAt,
+						},
+						'Managed replication job queued again after its turn'
+					);
+					continue;
+				}
 				await this.jobs.finish(job.id, token, {
 					status:
 						destination?.initState === 'initializing' ||

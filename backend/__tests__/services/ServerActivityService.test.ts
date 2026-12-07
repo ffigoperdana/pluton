@@ -400,6 +400,15 @@ describe('ServerActivityService', () => {
 			expect(sources.backups.getById).not.toHaveBeenCalled();
 		});
 
+		it('names the turn of a copy that continues after an earlier turn, timed from this turn', async () => {
+			replication = [replicationJob({ attempts: 3, updatedAt: NOW - 45_000 })];
+			const [item] = await service.list();
+			expect(item.progress).toBe(
+				'Copying the snapshot to its replica, turn 3. Each turn runs up to 24 h; data already in the replica is not sent again.'
+			);
+			expect(item.elapsedMs).toBe(45_000);
+		});
+
 		it.each([
 			['is unknown', () => sources.storages.getById.mockResolvedValue(null)],
 			['has no name', () => sources.storages.getById.mockResolvedValue({ name: null })],

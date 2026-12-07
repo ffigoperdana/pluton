@@ -122,10 +122,11 @@ export class ManagedReplicationStore {
 			.all(backupId)
 			.map(row => decode<ManagedReplicationJob>(row)!);
 	}
+	/** Longest-waiting first: a requeued or retried job waits behind jobs already queued. */
 	listRunnable() {
 		return this.sqlite
 			.prepare(
-				"SELECT * FROM managed_replication_jobs WHERE status='pending' ORDER BY created_at,id LIMIT 100"
+				"SELECT * FROM managed_replication_jobs WHERE status='pending' ORDER BY updated_at,created_at,id LIMIT 100"
 			)
 			.all()
 			.map(row => decode<ManagedReplicationJob>(row)!);
@@ -391,6 +392,17 @@ export class ManagedReplicationStore {
 				id,
 				ownerToken
 			).changes;
+	}
+	/**
+	 * Ends the owner's turn and queues the same job again. Only for a job whose copy was stopped at
+	 * the turn limit and whose processes are known to have stopped; the attempt count is kept.
+	 */
+	requeue(id: string, ownerToken: string): boolean {
+		return !!this.sqlite
+			.prepare(
+				"UPDATE managed_replication_jobs SET status='pending',owner_token=NULL,last_error_code=NULL,updated_at=? WHERE id=? AND owner_token=? AND status='running'"
+			)
+			.run(Date.now(), id, ownerToken).changes;
 	}
 	retry(id: string): boolean {
 		const job = this.getById(id);

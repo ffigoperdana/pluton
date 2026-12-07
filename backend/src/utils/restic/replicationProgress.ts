@@ -11,9 +11,14 @@ export type ProgressState = 'unobservable' | 'active' | 'stalled';
  * A first copy of a large plan legitimately runs for hours, so a fixed limit cannot tell a slow
  * copy from a stuck one. Progress is the I/O (`rchar` + `wchar`) and CPU time of Restic and its
  * Rclone backends. A command that moves less than `progressBytes` and uses less than
- * `progressCpuTicks` within `stallMs` is stopped. `limitMs` still bounds a job that keeps moving,
- * because replication has a single slot for the whole server. Where the counters cannot be read,
- * the previous fixed `legacyLimitMs` applies unchanged.
+ * `progressCpuTicks` within `stallMs` is stopped. Where the counters cannot be read, the previous
+ * fixed `legacyLimitMs` applies unchanged.
+ *
+ * `limitMs` is a turn, not a failure: replication has a single slot for the whole server, so a job
+ * that is still moving after `limitMs` is stopped and queued again behind the other waiting jobs.
+ * Restic saves its index while it copies, so the next turn skips what is already in the replica.
+ * A job ends as `timeout` only after `turns` turns, so a copy that never finishes cannot hold the
+ * slot forever.
  */
 export const REPLICATION_PROGRESS = {
 	sampleMs: 15_000,
@@ -23,6 +28,7 @@ export const REPLICATION_PROGRESS = {
 	progressCpuTicks: 30 * 100,
 	legacyLimitMs: 30 * 60_000,
 	limitMs: 24 * 60 * 60_000,
+	turns: 14,
 };
 
 export type ReplicationProgressLimits = typeof REPLICATION_PROGRESS;

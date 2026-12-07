@@ -61,6 +61,7 @@ describe('managed replication durable source, destination and execution fences',
 		store.reserveDestination(destination());
 	});
 	afterEach(() => {
+		jest.restoreAllMocks();
 		configureReplicaScopeResolver(undefined);
 		context.sqlite.close();
 	});
@@ -173,6 +174,35 @@ describe('managed replication durable source, destination and execution fences',
 		// A job waiting for its retry is pending, so it does not hold preparation back.
 		store.retry('job-01');
 		expect(store.hasRunningJob()).toBe(false);
+	});
+	it('queues an owned running job again behind the jobs that already wait, keeping its attempts', () => {
+		let now = 1_000;
+		jest.spyOn(Date, 'now').mockImplementation(() => ++now);
+		// A second completed backup of the same plan, with the same verified source binding.
+		context.sqlite.exec(
+			"CREATE TEMP TABLE second_backup AS SELECT * FROM backups WHERE id='backup-01'; UPDATE second_backup SET id='backup-02'; INSERT INTO backups SELECT * FROM second_backup;"
+		);
+		store.enqueue(input());
+		store.enqueue(input({ id: 'job-02', backupId: 'backup-02', createdAt: 2 }));
+		const token = 'a'.repeat(64);
+		expect(store.claim('job-01', token)?.attempts).toBe(1);
+		// Only the owner of a running job can end its turn.
+		expect(store.requeue('job-01', 'b'.repeat(64))).toBe(false);
+		expect(store.requeue('job-02', token)).toBe(false);
+		expect(store.requeue('job-01', token)).toBe(true);
+		expect(store.getById('job-01')).toMatchObject({
+			status: 'pending',
+			ownerToken: null,
+			lastErrorCode: null,
+			attempts: 1,
+		});
+		expect(store.hasRunningJob()).toBe(false);
+		// The job waiting longest goes first, so other plans are not held back by a long copy.
+		expect(store.listRunnable().map(row => row.id)).toEqual(['job-02', 'job-01']);
+		expect(store.requeue('job-01', token)).toBe(false);
+		expect(store.claim('job-02', token)?.status).toBe('running');
+		store.finish('job-02', token, { status: 'completed', destinationSnapshotId: 'a'.repeat(64) });
+		expect(store.claim('job-01', token)?.attempts).toBe(2);
 	});
 	it('lists source and destination storages only of a running transfer', () => {
 		expect(store.runningStorageIds()).toEqual([]);

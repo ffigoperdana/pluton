@@ -187,7 +187,10 @@ export class ServerActivityService {
 					kind: 'replication',
 					state: 'running',
 					label: storage?.name ? `Replication to ${storage.name}` : 'Replication',
-					progress: 'Copying the snapshot to its replica. Replication runs like a backup.',
+					progress:
+						job.attempts > 1
+							? `Copying the snapshot to its replica, turn ${job.attempts}. Each turn runs up to 24 h; data already in the replica is not sent again.`
+							: 'Copying the snapshot to its replica. Replication runs like a backup.',
 					plan,
 					backupId: job.backupId,
 					elapsedMs: Math.max(0, Date.now() - job.updatedAt),

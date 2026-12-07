@@ -36,6 +36,7 @@ function fixture() {
 		beginInitialization: jest.fn(() => true), finalizeInitialization: jest.fn(() => true),
 		finish: jest.fn((id, token, result) => { const row = rows.find(row => row.id === id); if (row.ownerToken !== token || row.status !== 'running') return false; Object.assign(row, { ...result, lastErrorCode: result.failureCode, verifiedAt: result.status === 'completed' ? Date.now() : null }); return true; }),
 		retry: jest.fn(id => { const row = rows.find(row => row.id === id); if (['failed', 'cancelled'].includes(row?.status)) { row.status = 'pending'; return true; } return false; }),
+		requeue: jest.fn((id, token) => { const row = rows.find(row => row.id === id); if (row?.ownerToken !== token || row.status !== 'running') return false; Object.assign(row, { status: 'pending', ownerToken: null, lastErrorCode: null }); return true; }),
 	};
 	const backups: any = { getById: jest.fn(() => backup), getAll: jest.fn(() => [backup]), update: jest.fn((id, patch) => { Object.assign(backup, patch); return backup; }) };
 	const plans: any = { getById: jest.fn(() => plan), getAll: jest.fn(() => []) };
@@ -170,27 +171,65 @@ describe('Managed Agent server replication', () => {
 	it('explicit retry verifies again and can recover a partial copy safely', async () => {
 		const f = fixture(); f.executor.copy.mockRejectedValueOnce(new ManagedReplicationError('timeout'));
 		await f.service.enqueueBackup('backup-01'); await f.service.tick();
+		// A timeout reported by the executor itself is not the end of a turn: it is not queued again.
+		expect(f.rows[0]).toMatchObject({ status: 'failed', lastErrorCode: 'timeout' });
+		expect(f.jobs.requeue).not.toHaveBeenCalled();
 		await f.service.retryFailed('backup-01'); await f.service.tick();
 		expect(f.rows[0]).toMatchObject({ status: 'completed', attempts: 2 });
 	});
-	it('lets a long first copy run past thirty minutes and stops it only at the job limit', async () => {
+	/** Runs one copy that only ends when the turn limit aborts it. */
+	async function runTurnToLimit(f: ReturnType<typeof fixture>, before?: () => void) {
+		let started!: () => void;
+		const copying = new Promise<void>(resolve => { started = resolve; });
+		let aborted = false;
+		f.executor.copy.mockImplementationOnce(async ({ signal }: { signal: AbortSignal }) => {
+			started();
+			before?.();
+			await new Promise<void>(resolve => signal.addEventListener('abort', () => { aborted = true; resolve(); }, { once: true }));
+			throw new ManagedReplicationError('cancelled', { step: 'copy' });
+		});
+		const tick = f.service.tick(); await copying;
+		await jest.advanceTimersByTimeAsync(6 * 60 * 60_000);
+		expect(aborted).toBe(false);
+		expect(f.rows[0]).toMatchObject({ status: 'running' });
+		await jest.advanceTimersByTimeAsync(REPLICATION_PROGRESS.limitMs - 6 * 60 * 60_000); await tick;
+		expect(aborted).toBe(true);
+	}
+	it('lets a long first copy run past thirty minutes, then queues it again at the end of its turn', async () => {
 		const f = fixture(); await f.service.enqueueBackup('backup-01');
 		jest.useFakeTimers();
 		try {
-			let started!: () => void;
-			const copying = new Promise<void>(resolve => { started = resolve; });
-			let aborted = false;
-			f.executor.copy.mockImplementation(async ({ signal }: { signal: AbortSignal }) => {
-				started();
-				await new Promise<void>(resolve => signal.addEventListener('abort', () => { aborted = true; resolve(); }, { once: true }));
-				throw new ManagedReplicationError('cancelled');
-			});
-			const tick = f.service.tick(); await copying;
-			await jest.advanceTimersByTimeAsync(6 * 60 * 60_000);
-			expect(aborted).toBe(false);
-			expect(f.rows[0]).toMatchObject({ status: 'running' });
-			await jest.advanceTimersByTimeAsync(REPLICATION_PROGRESS.limitMs - 6 * 60 * 60_000); await tick;
-			expect(f.rows[0]).toMatchObject({ status: 'failed', lastErrorCode: 'timeout' });
+			await runTurnToLimit(f);
+			expect(f.rows[0]).toMatchObject({ status: 'pending', attempts: 1, lastErrorCode: null, ownerToken: null });
+			expect(serverLogger.info).toHaveBeenCalledWith(
+				expect.objectContaining({ event: 'managed_replication_job_requeued', backupId: 'backup-01', attempt: 1, step: 'copy', durationMs: REPLICATION_PROGRESS.limitMs }),
+				expect.any(String)
+			);
+			expect(serverLogger.warn).not.toHaveBeenCalledWith(expect.objectContaining({ event: 'managed_replication_job_failed' }), expect.any(String));
+			// The next turn continues the same job; the default copy now completes.
+			await f.service.tick();
+			expect(f.executor.copy).toHaveBeenCalledTimes(2);
+			expect(f.rows[0]).toMatchObject({ status: 'completed', attempts: 2 });
+		} finally { jest.useRealTimers(); }
+	});
+	it('fails a job as timeout when its last turn ends, without queueing it again', async () => {
+		const f = fixture(); await f.service.enqueueBackup('backup-01');
+		f.rows[0].attempts = REPLICATION_PROGRESS.turns - 1;
+		jest.useFakeTimers();
+		try {
+			await runTurnToLimit(f);
+			expect(f.rows[0]).toMatchObject({ status: 'failed', lastErrorCode: 'timeout', attempts: REPLICATION_PROGRESS.turns });
+			expect(f.jobs.requeue).not.toHaveBeenCalled();
+			await f.service.tick(); expect(f.executor.copy).toHaveBeenCalledTimes(1);
+		} finally { jest.useRealTimers(); }
+	});
+	it('keeps a turn that ends during destination initialization uncertain', async () => {
+		const f = fixture(); await f.service.enqueueBackup('backup-01');
+		jest.useFakeTimers();
+		try {
+			await runTurnToLimit(f, () => { f.destinations.get('d'.repeat(64)).initState = 'initializing'; });
+			expect(f.rows[0]).toMatchObject({ status: 'uncertain', lastErrorCode: 'timeout' });
+			expect(f.jobs.requeue).not.toHaveBeenCalled();
 		} finally { jest.useRealTimers(); }
 	});
 	it('keeps uncertain child termination fenced even when the operation timed out', async () => {
