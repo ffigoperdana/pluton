@@ -1761,4 +1761,98 @@ describe('PlanService', () => {
 			);
 		});
 	});
+
+	describe('replication pause', () => {
+		const managed = (patch: Record<string, unknown> = {}) =>
+			({
+				id: 'plan-123',
+				method: 'backup',
+				sourceType: 'device',
+				sourceId: 'device-01',
+				settings: { replication: { enabled: true, storages: [] } },
+				...patch,
+			}) as any;
+		const control = () => ({
+			pausePlan: jest.fn(async () => ({ pausedAt: 1_000, stopping: true })),
+			resumePlan: jest.fn(async () => true),
+			pausedAt: jest.fn(() => 1_000),
+		});
+
+		it('refuses to pause while a replica promotion of the plan is active', async () => {
+			const replication = control();
+			planService.setReplicationControl(replication);
+			planService.setPromotionGuard({ activeForPlan: () => ({ status: 'catching-up' }) });
+			mockPlanStore.getById.mockResolvedValue(managed());
+			await expect(planService.pauseReplication('plan-123')).rejects.toMatchObject({
+				statusCode: 409,
+				message: 'Finish or cancel the replica promotion of this plan before pausing its replication.',
+			});
+			expect(replication.pausePlan).not.toHaveBeenCalled();
+		});
+
+		it('pauses a Managed Agent plan with replication through the executor', async () => {
+			const replication = control();
+			planService.setReplicationControl(replication);
+			mockPlanStore.getById.mockResolvedValue(managed());
+			await expect(planService.pauseReplication('plan-123')).resolves.toEqual({
+				pausedAt: 1_000,
+				stopping: true,
+			});
+			expect(replication.pausePlan).toHaveBeenCalledWith('plan-123');
+		});
+
+		it.each([
+			['a local plan', { sourceType: 'device', sourceId: 'main' }],
+			['a sync plan', { method: 'sync' }],
+			['a plan without replication', { settings: { replication: { enabled: false } } }],
+			['a plan without settings', { settings: undefined }],
+		])('refuses to pause %s', async (_name, patch) => {
+			const replication = control();
+			planService.setReplicationControl(replication);
+			mockPlanStore.getById.mockResolvedValue(managed(patch));
+			await expect(planService.pauseReplication('plan-123')).rejects.toMatchObject({
+				statusCode: 409,
+			});
+			expect(replication.pausePlan).not.toHaveBeenCalled();
+		});
+
+		it('returns 404 for an unknown plan and 503 without the executor', async () => {
+			mockPlanStore.getById.mockResolvedValue(null);
+			await expect(planService.pauseReplication('missing')).rejects.toMatchObject({
+				statusCode: 404,
+			});
+			await expect(planService.resumeReplication('missing')).rejects.toMatchObject({
+				statusCode: 404,
+			});
+			mockPlanStore.getById.mockResolvedValue(managed());
+			await expect(planService.pauseReplication('plan-123')).rejects.toMatchObject({
+				statusCode: 503,
+			});
+			await expect(planService.resumeReplication('plan-123')).rejects.toMatchObject({
+				statusCode: 503,
+			});
+		});
+
+		it('resumes any existing plan, even after replication was turned off', async () => {
+			const replication = control();
+			planService.setReplicationControl(replication);
+			mockPlanStore.getById.mockResolvedValue(
+				managed({ settings: { replication: { enabled: false } } })
+			);
+			await expect(planService.resumeReplication('plan-123')).resolves.toEqual({ resumed: true });
+			expect(replication.resumePlan).toHaveBeenCalledWith('plan-123');
+		});
+
+		it('reports when the plan replication is paused', async () => {
+			mockPlanStore.getById.mockResolvedValue(managed());
+			await expect(planService.getPlan('plan-123')).resolves.not.toHaveProperty(
+				'replicationPausedAt'
+			);
+			planService.setReplicationControl(control());
+			mockPlanStore.getById.mockResolvedValue(managed());
+			await expect(planService.getPlan('plan-123')).resolves.toMatchObject({
+				replicationPausedAt: 1_000,
+			});
+		});
+	});
 });

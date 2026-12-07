@@ -54,9 +54,17 @@ import { BRAND_NAME } from '../utils/brand';
  * It manages database state, orchestrates local execution via BaseBackupManager,
  * and delegates remote execution to strategies.
  */
+/** The part of ManagedReplicationService that pauses a plan's replication. */
+export interface ReplicationControl {
+	pausePlan(planId: string): Promise<{ pausedAt: number; stopping: boolean }>;
+	resumePlan(planId: string): Promise<boolean>;
+	pausedAt(planId: string): number | null;
+}
+
 export class PlanService {
 	protected scheduleReconciler: ScheduleReconciler;
 	private readonly removingPlans = new Set<string>();
+	private replicationControl?: ReplicationControl;
 
 	constructor(
 		protected localAgent: BaseBackupManager,
@@ -95,7 +103,47 @@ export class PlanService {
 		if (!result) {
 			throw new NotFoundError('Plan not found');
 		}
-		return result;
+		if (!this.replicationControl) return result;
+		return Object.assign(result, {
+			replicationPausedAt: this.replicationControl.pausedAt(result.id),
+		});
+	}
+
+	setReplicationControl(control: ReplicationControl) {
+		this.replicationControl = control;
+	}
+
+	/** docs/REPLICATION_PAUSE.md: the plan's replication waits; its backups are not affected. */
+	public async pauseReplication(planId: string) {
+		const plan = await this.planStore.getById(planId, false);
+		if (!plan) throw new NotFoundError('Plan not found');
+		if (
+			plan.method !== 'backup' ||
+			!RemoteBackupService.isRemoteFilesystemPlan(plan) ||
+			!plan.settings?.replication?.enabled
+		)
+			throw new AppError(
+				409,
+				'Only a Managed Agent backup plan with replication enabled can pause its replication.'
+			);
+		// A promotion waits for the plan's copies to catch up; a pause would hold it forever.
+		if (this.promotions?.activeForPlan(plan.id))
+			throw new AppError(
+				409,
+				'Finish or cancel the replica promotion of this plan before pausing its replication.'
+			);
+		if (!this.replicationControl)
+			throw new AppError(503, 'Managed replication executor is unavailable.');
+		return this.replicationControl.pausePlan(plan.id);
+	}
+
+	/** Always allowed for an existing plan, so a pause can be lifted after settings changed. */
+	public async resumeReplication(planId: string) {
+		const plan = await this.planStore.getById(planId, false);
+		if (!plan) throw new NotFoundError('Plan not found');
+		if (!this.replicationControl)
+			throw new AppError(503, 'Managed replication executor is unavailable.');
+		return { resumed: await this.replicationControl.resumePlan(plan.id) };
 	}
 
 	public async getBackupHistory(planId: string, input: unknown) {

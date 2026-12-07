@@ -360,6 +360,7 @@ export async function createApp(): Promise<{ app: Express; shutdown: () => Promi
 		managedReplicationStore,
 		relocationStore
 	);
+	planService.setReplicationControl(managedReplicationService);
 	const relocationService = new PlanRepositoryRelocationService(
 		relocationStore,
 		planStore,

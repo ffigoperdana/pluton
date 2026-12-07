@@ -16,6 +16,12 @@ export function createPlanRouter(controller: PlanController, router: Router = Ro
 	router.post('/:id/action/backup', authM, controller.performBackup.bind(controller));
 	router.post('/:id/action/resume', authM, controller.resumeBackup.bind(controller));
 	router.post('/:id/action/pause', authM, controller.pauseBackup.bind(controller));
+	router.post('/:id/action/replication-pause', authM, controller.pauseReplication.bind(controller));
+	router.post(
+		'/:id/action/replication-resume',
+		authM,
+		controller.resumeReplication.bind(controller)
+	);
 	router.post('/:id/action/prune', authM, controller.pruneBackup.bind(controller));
 	router.post('/:id/action/unlock', authM, controller.unlockRepo.bind(controller));
 	router.post('/:id/action/checkintegrity', authM, controller.checkIntegrity.bind(controller));

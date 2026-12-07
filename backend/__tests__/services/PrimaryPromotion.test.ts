@@ -498,6 +498,20 @@ describe('primary promotion start', () => {
 		).rejects.toThrow('open backup failover');
 		expect(t.store.activeForPlan('plan-01')).toBeNull();
 	});
+
+	it('refuses to promote while the plan replication is paused', async () => {
+		const t = setup();
+		const jobs = new ManagedReplicationStore(t.sqlite);
+		jobs.pausePlan('plan-01');
+		await expect(
+			t.service.start({ planId: 'plan-01', replicationId: 'replica-s3' })
+		).rejects.toThrow('Resume Replication of this plan before promoting its replica.');
+		expect(t.store.activeForPlan('plan-01')).toBeNull();
+		jobs.resumePlan('plan-01');
+		await expect(
+			t.service.start({ planId: 'plan-01', replicationId: 'replica-s3' })
+		).resolves.toMatchObject({ planId: 'plan-01' });
+	});
 });
 
 describe('primary promotion', () => {

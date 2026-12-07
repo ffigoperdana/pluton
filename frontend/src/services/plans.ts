@@ -366,6 +366,26 @@ export function useResumePlan() {
    });
 }
 
+// Pause or resume the plan's replication (docs/REPLICATION_PAUSE.md); backups are not affected.
+export async function setPlanReplicationPaused({ id, paused }: { id: string; paused: boolean }) {
+   const header = new Headers({ 'Content-Type': 'application/json', Accept: 'application/json' });
+   return mutationResponse<{ success: boolean; message?: string }>(
+      `${API_URL}/plans/${encodeURIComponent(id)}/action/${paused ? 'replication-pause' : 'replication-resume'}`,
+      { method: 'POST', credentials: 'include', headers: header },
+   );
+}
+
+export function useSetPlanReplicationPaused() {
+   const queryClient = useQueryClient();
+   return useMutation({
+      mutationFn: setPlanReplicationPaused,
+      onSuccess: (_res, { id }) => {
+         queryClient.invalidateQueries({ queryKey: ['plan', id] });
+         queryClient.invalidateQueries({ queryKey: ['server-activity'] });
+      },
+   });
+}
+
 // Prune Backup Plan
 export async function prunePlan(id: string) {
    const header = new Headers({ 'Content-Type': 'application/json', Accept: 'application/json' });

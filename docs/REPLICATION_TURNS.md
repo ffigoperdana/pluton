@@ -38,6 +38,8 @@ stopped, losing at most the packs uploaded in the last 10 minutes.
 - **Longest-waiting first.** `listRunnable` orders pending jobs by `updated_at` instead of
   `created_at`. A requeued or retried job waits behind the jobs that were already queued, so other
   plans get the slot between the turns of a long first copy. Nothing else updates a pending job.
+  This was not enough when the long plan had older queued jobs of its own; turns are shared per
+  plan since [REPLICATION_PAUSE.md](REPLICATION_PAUSE.md).
 - **Activity panel.** From the second turn on, a running replication reads _Copying the snapshot to
   its replica, turn N. Each turn runs up to 24 h; data already in the replica is not sent again._
   The elapsed time is still counted from the start of the current turn.

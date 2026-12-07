@@ -204,6 +204,52 @@ describe('managed replication durable source, destination and execution fences',
 		store.finish('job-02', token, { status: 'completed', destinationSnapshotId: 'a'.repeat(64) });
 		expect(store.claim('job-01', token)?.attempts).toBe(2);
 	});
+	it('holds the jobs of a paused plan back from listing and claim until it is resumed', () => {
+		store.enqueue(input());
+		const token = 'a'.repeat(64);
+		expect(store.pausedAt('plan-01')).toBeNull();
+		const pausedAt = store.pausePlan('plan-01');
+		expect(pausedAt).toEqual(expect.any(Number));
+		// Pausing again keeps the first time.
+		expect(store.pausePlan('plan-01')).toBe(pausedAt);
+		expect(store.listRunnable()).toEqual([]);
+		expect(store.claim('job-01', token)).toBeNull();
+		expect(store.getById('job-01')).toMatchObject({ status: 'pending', attempts: 0 });
+		// Waiting jobs still lock the plan; the refusal says how to get out of the pause.
+		expect(() => store.assertPlanIdle('plan-01')).toThrow('Resume Replication');
+		expect(store.resumePlan('plan-01')).toBe(true);
+		expect(() => store.assertPlanIdle('plan-01')).toThrow('Managed replication is pending');
+		expect(store.resumePlan('plan-01')).toBe(false);
+		expect(store.pausedAt('plan-01')).toBeNull();
+		expect(store.listRunnable().map(row => row.id)).toEqual(['job-01']);
+		expect(store.claim('job-01', token)?.status).toBe('running');
+	});
+	it('lists the oldest waiting job of every plan before the second job of any plan', () => {
+		store.enqueue(input());
+		/** A queued job that only differs in its identity, plan and waiting time. */
+		const queue = (id: string, planId: string, updatedAt: number) =>
+			context.sqlite.exec(
+				`CREATE TEMP TABLE queued AS SELECT * FROM managed_replication_jobs WHERE id='job-01';
+				 UPDATE queued SET id='${id}', plan_id='${planId}', backup_id='backup-${id}', updated_at=${updatedAt};
+				 INSERT INTO managed_replication_jobs SELECT * FROM queued; DROP TABLE queued;`
+			);
+		context.sqlite.prepare("UPDATE managed_replication_jobs SET updated_at=1 WHERE id='job-01'").run();
+		queue('job-a2', 'plan-01', 2);
+		queue('job-a3', 'plan-01', 3);
+		queue('job-b1', 'plan-02', 4);
+		expect(store.listRunnable().map(row => row.id)).toEqual(['job-01', 'job-b1', 'job-a2', 'job-a3']);
+		// Rows carry only job columns.
+		expect(store.listRunnable()[0]).not.toHaveProperty('planRank');
+		store.pausePlan('plan-02');
+		expect(store.listRunnable().map(row => row.id)).toEqual(['job-01', 'job-a2', 'job-a3']);
+	});
+	it('drops the pause of a removed plan', () => {
+		store.pausePlan('plan-01');
+		context.sqlite.exec(
+			"DELETE FROM remote_managed_repositories; DELETE FROM backups; DELETE FROM plans WHERE id='plan-01';"
+		);
+		expect(store.pausedAt('plan-01')).toBeNull();
+	});
 	it('lists source and destination storages only of a running transfer', () => {
 		expect(store.runningStorageIds()).toEqual([]);
 		store.enqueue(input());
