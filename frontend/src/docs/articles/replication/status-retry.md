@@ -17,8 +17,8 @@ Contoh fiktif: backup `app-01` sukses, mirror A Completed dan mirror B Failed. N
 
 | Kondisi | Makna dan tindakan |
 | --- | --- |
-| Pending | Menunggu antrean server; salinan diserialkan secara global. Periksa pekerjaan lain dan kemajuan, jangan menambah concurrency |
-| In progress | Executor sedang menyalin/memeriksa. Tunggu hasil; jangan membuat replay atau mengubah storage/binding |
+| Pending | Menunggu antrean server; salinan diserialkan secara global. Pending dengan **Attempts** di atas 0 berarti giliran 24 jam sebelumnya sudah habis dan job menunggu giliran berikutnya. Periksa pekerjaan lain dan kemajuan, jangan menambah concurrency |
+| In progress | Executor sedang menyalin/memeriksa. Tunggu hasil; jangan membuat replay atau mengubah storage/binding. Satu giliran paling lama 24 jam; lama berjalan di panel **Activity** dihitung dari awal giliran itu |
 | Completed | Snapshot tujuan dan artefak yang diwajibkan diverifikasi. Ini belum membuktikan SQL import/aplikasi pulih |
 | Failed / cancelled yang dapat diulang | Tinjau safe code dan penyebab, lalu retry eksplisit yang diizinkan backend |
 | Uncertain | Tidak ada kepastian proses/initialization selesai. UI dapat menampilkannya sebagai Failed dengan **Decision** terkait; replay/perubahan sumber tetap ditolak |
@@ -46,7 +46,7 @@ Rekonsiliasi pending/admission setelah restart berbeda dari retry failed/cancell
 | `repository-locked`, `retention-denied` | Tinjau proses/kebijakan storage; tidak ada automatic unlock/prune/purge Managed Agent |
 | `platform-not-supported` | Init/copy Managed Agent tidak didukung di Windows; gunakan deployment yang mendukung melalui proses terpisah |
 | `stalled` | Restic/Rclone tidak membaca, menulis, atau memakai CPU berarti selama 10 menit. Periksa jaringan atau DNS ke tujuan, lalu retry. Data yang sudah terunggah dan tercatat di indeks sementara Restic tidak dikirim ulang |
-| `timeout` | Job melewati batas mutlak 24 jam walaupun masih bergerak (salinan pertama plan sangat besar). Retry melanjutkan dari data yang sudah tercatat; selama job berjalan, replikasi plan lain menunggu |
+| `timeout` | Job sudah menghabiskan 14 giliran 24 jam dan salinannya belum selesai. Job yang masih bergerak di akhir giliran tidak gagal: job itu masuk antrean lagi di belakang job lain dan lanjut otomatis tanpa mengirim ulang data yang sudah tercatat. Bila `timeout` tetap muncul, periksa kecepatan upload ke tujuan sebelum Retry. Kode yang sama juga dipakai bila satu perintah berhenti di batas tetap 30 menit karena progresnya tidak dapat dibaca |
 | `execution-interrupted`, `execution-uncertain`, `initialization-uncertain`, `claim-lost` | Jangan replay atau melepas state manual; kepastian proses/ownership perlu ditinjau |
 
 Tindakan detach/removal juga ditahan saat pending/running/uncertain. Setelah hasil sah, ikuti [detach dan retention](/docs/replication/retention-restore). Laporan publik hanya memuat contoh sintetis serta safe code; jangan menyertakan credential, raw process output, atau inventaris repository.

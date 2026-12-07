@@ -57,7 +57,7 @@ and `timeout`.
 | First copy keeps uploading for 6 hours | `timeout` at 30 min, manual retry | runs to completion |
 | Restic/Rclone wait with no I/O and no CPU | stopped at 30 min (`timeout`) | stopped after 10 min (`stalled`) |
 | Restic retry loop moving a few KB per attempt | stopped at 30 min | stopped after 10 min (`stalled`) |
-| Job keeps moving for more than 24 hours | n/a | `timeout`; Retry continues from recorded data |
+| Job keeps moving for more than 24 hours | n/a | `timeout`; Retry continues from recorded data (since [REPLICATION_TURNS.md](REPLICATION_TURNS.md): queued again automatically) |
 | Counters unreadable | 30 min | 30 min (unchanged) |
 
 Both codes end as `failed`, so the queue slot is released and Retry is allowed. A stop that cannot

@@ -2,6 +2,10 @@
 
 Halaman ini merangkum fitur yang ada pada source saat panduan ditulis. Halaman ini bukan feed rilis live atau bukti bahwa source tersebut sudah terpasang di suatu server.
 
+## Replikasi pertama yang lebih dari 24 jam
+
+Salinan pertama plan besar ke replika S3 tidak lagi gagal setiap 24 jam. Sebelumnya job replikasi yang masih menyalin dihentikan tepat 24 jam dan berstatus **Failed** (`timeout`), lalu antrean pindah ke backup berikutnya dan job yang gagal perlu di-Retry satu per satu. Data yang sudah terkirim memang tidak hilang, tetapi tampilannya seolah-olah salinan dimulai ulang. Kini 24 jam adalah satu giliran: job yang masih bergerak masuk antrean lagi di belakang job lain dan lanjut otomatis, tanpa mengirim ulang data yang sudah tercatat di replika. Replikasi plan lain tetap mendapat giliran di antaranya. Job baru gagal dengan `timeout` setelah 14 giliran. Mulai giliran kedua, panel **Activity** menampilkan nomor gilirannya. Job yang sudah gagal dengan `timeout` sebelum perubahan ini tetap perlu di-Retry. Lihat [status dan retry replika](/docs/replication/status-retry).
+
 ## Tampilan panel Activity
 
 Panel **Activity** kini punya ringkasan di bagian atas (berjalan, menunggu backup, export yang disiapkan) dan menampilkan tiap proses sebagai kartu dengan ikon dan label status. Tombol **Activity** tidak lagi menghitung export lama: sebelumnya tombol bertuliskan misalnya _Activity · 3_ padahal ketiganya export yang sudah gagal atau kedaluwarsa. Export yang gagal, dibatalkan, atau kedaluwarsa kini dilipat di **Show earlier exports**, sedangkan export yang berjalan atau siap diunduh tetap tampil di atas. Setiap daftar berhalaman, 5 kartu per halaman, sehingga panel tidak perlu digulir panjang saat prosesnya banyak. Lihat [Backup didahulukan dan panel Activity](/docs/operations/backup-priority).
