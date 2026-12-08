@@ -20,6 +20,26 @@ export type ServerActivity = {
    canRunNow: boolean;
 };
 
+/**
+ * One plan in the replication queue (docs/ACTIVITY_REPLICATION_QUEUE.md): the server copies one
+ * replica at a time; a plan copies, waits in line, waits behind an uncertain copy, or is paused.
+ */
+export type ReplicationQueueItem = {
+   plan: { id: string; name: string };
+   state: 'copying' | 'waiting' | 'uncertain' | 'paused';
+   pending: number;
+   running: number;
+   uncertain: number;
+   /** Place in line of a waiting plan; 1 runs next. */
+   position: number | null;
+   waitingMs: number | null;
+   pausedMs: number | null;
+   destinations: string[];
+};
+
+/** Server work, and the replication queue; `replication` is null when the server could not read it. */
+export type ActivityOverview = { items: ServerActivity[]; replication: ReplicationQueueItem[] | null };
+
 export class ServerActivityError extends Error {
    readonly status: number;
    constructor(message: string, status: number) {
@@ -61,6 +81,39 @@ export function parseServerActivity(data: unknown): ServerActivity[] {
    throw new ServerActivityError('Server activity could not be verified. Retry shortly.', 0);
 }
 
+const QUEUE_STATES: ReplicationQueueItem['state'][] = ['copying', 'waiting', 'uncertain', 'paused'];
+const optionalCount = (value: unknown) => value === null || count(value);
+
+function validQueueItem(entry: unknown): entry is ReplicationQueueItem {
+   const value = record(entry);
+   const plan = record(value?.plan);
+   const destinations = value?.destinations;
+   return (
+      !!value &&
+      !!plan &&
+      text(plan.id, 128) &&
+      (plan.id as string).length > 0 &&
+      text(plan.name, 200) &&
+      QUEUE_STATES.includes(value.state as ReplicationQueueItem['state']) &&
+      ['pending', 'running', 'uncertain'].every((key) => count(value[key])) &&
+      (value.position === null || (count(value.position) && (value.position as number) >= 1)) &&
+      optionalCount(value.waitingMs) &&
+      optionalCount(value.pausedMs) &&
+      Array.isArray(destinations) &&
+      destinations.length <= 4 &&
+      destinations.every((name) => text(name, 200))
+   );
+}
+
+/** The replication queue: missing (an older server) is empty, null is unreadable, anything else is refused. */
+export function parseReplicationQueue(data: unknown): ReplicationQueueItem[] | null {
+   const replication = record(record(data)?.result)?.replication;
+   if (replication === undefined) return [];
+   if (replication === null) return null;
+   if (Array.isArray(replication) && replication.length <= 100 && replication.every(validQueueItem)) return replication;
+   throw new ServerActivityError('Server activity could not be verified. Retry shortly.', 0);
+}
+
 async function request(url: string, method: 'GET' | 'POST', signal?: AbortSignal) {
    const response = await fetch(url, { method, credentials: 'include', cache: 'no-store', redirect: 'error', signal });
    const data: unknown = await response.json().catch(() => undefined);
@@ -73,6 +126,25 @@ async function request(url: string, method: 'GET' | 'POST', signal?: AbortSignal
 
 export async function fetchServerActivity(api: string, signal?: AbortSignal) {
    return parseServerActivity(await request(`${api}/activity`, 'GET', signal));
+}
+
+/** Server work and the replication queue, from one request. */
+export async function fetchActivityOverview(api: string, signal?: AbortSignal): Promise<ActivityOverview> {
+   const data = await request(`${api}/activity`, 'GET', signal);
+   return { items: parseServerActivity(data), replication: parseReplicationQueue(data) };
+}
+
+/**
+ * Pauses or resumes the replication of one plan (docs/REPLICATION_PAUSE.md) and returns the
+ * server's confirmation. Backups of the plan are not affected.
+ */
+export async function setReplicationPaused(api: string, planId: string, paused: boolean) {
+   if (!text(planId, 128) || !planId) throw new ServerActivityError('Select one plan.', 400);
+   const data = record(
+      await request(`${api}/plans/${encodeURIComponent(planId)}/action/${paused ? 'replication-pause' : 'replication-resume'}`, 'POST'),
+   );
+   if (data?.success !== true) throw new ServerActivityError('The server did not confirm the change.', 0);
+   return text(data.message, 300) && data.message ? (data.message as string) : paused ? 'Replication paused.' : 'Replication resumed.';
 }
 
 /** Stops a read, or lets it run while a backup uses its storage server. */

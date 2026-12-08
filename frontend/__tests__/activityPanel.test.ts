@@ -196,7 +196,7 @@ test('the Activity button counts server work and says when it waits for a backup
       await view.until(() => view.trigger().textContent === 'Activity · 1 running', 'count without paused work');
       // Opening also refreshes the exports of this session owner.
       assert.equal(view.refreshes(), 1);
-      await view.click(view.body(), 'Check exports');
+      await view.open();
       assert.equal(view.refreshes(), 2);
    } finally {
       await view.cleanup();
@@ -519,6 +519,156 @@ test('earlier exports page five at a time', async () => {
       await view.click(view.body(), 'Hide earlier exports');
       await view.click(view.body(), 'Show earlier exports (25)');
       assert.match(pager().textContent!, /Page 5 of 5/);
+   } finally {
+      await view.cleanup();
+   }
+});
+
+const running = { ...replication, plan: { id: 'plan-01', name: 'Example app' }, backupId: 'backup-01' };
+const queueEntry = (name: string, id: string, patch: Record<string, unknown> = {}) => ({
+   plan: { id, name },
+   state: 'waiting',
+   pending: 1,
+   running: 0,
+   uncertain: 0,
+   position: null,
+   waitingMs: 3_600_000,
+   pausedMs: null,
+   destinations: ['Replica SFTP'],
+   ...patch,
+});
+const copying = queueEntry('Example app', 'plan-01', { state: 'copying', running: 1, pending: 17 });
+const next = queueEntry('Example files', 'plan-02', { position: 1, pending: 2 });
+const second = queueEntry('Example database', 'plan-03', { position: 2, destinations: [] });
+const pausedPlan = queueEntry('Example archive', 'plan-04', { state: 'paused', pending: 18, waitingMs: null, pausedMs: 7_200_000 });
+const overview = (items: unknown[], replication: unknown) => ({ status: 200, body: { success: true, result: { items, replication } } });
+
+test('the replication queue shows every plan with its place in line, and the button counts queued plans', async () => {
+   const view = await render(() => overview([running], [copying, next, second, pausedPlan]));
+   try {
+      await view.until(() => view.trigger().textContent === 'Activity · 1 running · 2 queued', 'button text');
+      await view.open();
+      await view.until(() => view.text().includes('Replication queue'), 'queue section');
+      assert.match(view.text(), /2 plans queued for replication/);
+
+      const rows = [...view.body().querySelectorAll('section[aria-labelledby="activity-replication"] li')];
+      assert.deepEqual(
+         rows.map((row) => row.querySelector('strong')!.textContent),
+         ['Example app', 'Example files', 'Example database', 'Example archive'],
+      );
+      assert.match(rows[0].textContent!, /Copying/);
+      assert.match(rows[0].textContent!, /Copying now · 17 more copies waiting · to Replica SFTP/);
+      assert.deepEqual(view.labels(rows[0]), ['Pause replication…']);
+      assert.match(rows[1].textContent!, /Next in line/);
+      assert.match(rows[1].textContent!, /2 copies waiting for 1 h 0 min · to Replica SFTP/);
+      assert.match(rows[1].textContent!, /Runs next, when the current copy finishes or its turn ends\./);
+      assert.deepEqual(view.labels(rows[1]), ['Pause replication']);
+      assert.match(rows[2].textContent!, /#2 in line/);
+      assert.match(rows[2].textContent!, /1 copy waiting for 1 h 0 min/);
+      assert.doesNotMatch(rows[2].textContent!, / · to /);
+      assert.match(rows[2].textContent!, /Waits for 1 plan ahead of it\./);
+      assert.match(rows[3].textContent!, /Paused/);
+      assert.match(rows[3].textContent!, /Paused 2 h 0 min ago · 18 copies waiting · to Replica SFTP/);
+      assert.deepEqual(view.labels(rows[3]), ['Resume replication']);
+
+      // The running copy in Server work can be paused too.
+      assert.deepEqual(view.labels(view.entry('Replication to example.internal')), ['Pause replication…']);
+      assert.equal(view.posts().length, 0);
+   } finally {
+      await view.cleanup();
+   }
+});
+
+test('Pause and Resume use the plan actions; pausing a running copy asks first', async () => {
+   let queue: unknown[] = [copying, next, pausedPlan];
+   const view = await render((url, method) => {
+      if (method === 'POST') {
+         if (url.pathname.endsWith('/replication-pause') && url.pathname.includes('plan-02'))
+            queue = [copying, { ...next, state: 'paused', position: null, pausedMs: 0 }, pausedPlan];
+         return {
+            status: 200,
+            body: {
+               success: true,
+               message: url.pathname.endsWith('/replication-resume') ? 'Replication resumed.' : 'Replication paused.',
+            },
+         };
+      }
+      return overview([running], queue);
+   });
+   const row = (name: string) =>
+      [...view.body().querySelectorAll('section[aria-labelledby="activity-replication"] li')].find(
+         (value) => value.querySelector('strong')?.textContent === name,
+      )!;
+   try {
+      await view.open();
+      await view.until(() => view.text().includes('Next in line'), 'queue');
+
+      // A waiting plan pauses at once.
+      await view.click(row('Example files'), 'Pause replication');
+      await view.until(() => view.posts().length === 1, 'pause request');
+      assert.equal(view.posts()[0].url.pathname, '/api/plans/plan-02/action/replication-pause');
+      await view.until(() => view.labels(row('Example files')).includes('Resume replication'), 'paused row');
+      assert.ok([...view.body().querySelectorAll('[role="status"]')].some((value) => value.textContent === 'Replication paused.'));
+
+      // A paused plan resumes.
+      await view.click(row('Example archive'), 'Resume replication');
+      await view.until(() => view.posts().length === 2, 'resume request');
+      assert.equal(view.posts()[1].url.pathname, '/api/plans/plan-04/action/replication-resume');
+
+      // A running copy stops when paused, so it asks first, and can be kept.
+      await view.click(row('Example app'), 'Pause replication…');
+      assert.match(row('Example app').textContent!, /Pause\? The running copy stops and continues from its recorded data on Resume\./);
+      assert.deepEqual(view.labels(row('Example app')), ['Pause', 'Keep copying']);
+      // The card in Server work keeps its own confirmation.
+      assert.deepEqual(view.labels(view.entry('Replication to example.internal')), ['Pause replication…']);
+      await view.click(row('Example app'), 'Keep copying');
+      assert.equal(view.posts().length, 2);
+      await view.click(view.entry('Replication to example.internal'), 'Pause replication…');
+      await view.click(view.entry('Replication to example.internal'), 'Pause');
+      await view.until(() => view.posts().length === 3, 'pause running copy');
+      assert.equal(view.posts()[2].url.pathname, '/api/plans/plan-01/action/replication-pause');
+   } finally {
+      await view.cleanup();
+   }
+});
+
+test('a refused pause, an unreadable queue and an uncertain copy are explained', async () => {
+   let queue: unknown = [next];
+   const view = await render((url, method) =>
+      method === 'POST'
+         ? { status: 409, body: { success: false, error: 'Finish or cancel the replica promotion of this plan before pausing its replication.' } }
+         : overview([], queue),
+   );
+   const alerts = () => [...view.body().querySelectorAll('[role="alert"]')].map((value) => value.textContent);
+   try {
+      await view.open();
+      await view.until(() => view.text().includes('Next in line'), 'queue');
+      await view.click(view.entry('Example files'), 'Pause replication');
+      await view.until(() => view.text().includes('replica promotion'), 'refusal');
+      assert.deepEqual(alerts(), ['Finish or cancel the replica promotion of this plan before pausing its replication.']);
+      assert.deepEqual(view.labels(view.entry('Example files')), ['Pause replication']);
+
+      queue = null;
+      await view.open();
+      await view.until(() => view.text().includes('The replication queue could not be read.'), 'unreadable queue');
+      // The rest of the panel still shows.
+      assert.match(view.text(), /Nothing is running on the server\./);
+      assert.doesNotMatch(view.text(), /No replica copy is waiting/);
+
+      queue = [queueEntry('Example files', 'plan-02', { state: 'uncertain', pending: 2, uncertain: 1 })];
+      await view.open();
+      await view.until(() => view.text().includes('is uncertain'), 'uncertain copy');
+      assert.ok(
+         alerts().includes(
+            'No replica copy runs: a copy of Example files is uncertain. Ask an administrator to review it; the other plans wait until then.',
+         ),
+      );
+      assert.match(view.entry('Example files').textContent!, /1 copy uncertain · 2 copies waiting/);
+
+      queue = [];
+      await view.open();
+      await view.until(() => view.text().includes('No replica copy is waiting.'), 'empty queue');
+      assert.equal(view.trigger().textContent, 'Activity');
    } finally {
       await view.cleanup();
    }

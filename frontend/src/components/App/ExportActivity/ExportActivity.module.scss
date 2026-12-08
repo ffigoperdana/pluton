@@ -83,7 +83,7 @@
 
 .summary {
    display: grid;
-   grid-template-columns: repeat(3, minmax(0, 1fr));
+   grid-template-columns: repeat(4, minmax(0, 1fr));
    gap: 8px;
 }
 .stat {
@@ -342,6 +342,11 @@
    span {
       flex: 1 1 180px;
    }
+}
+/* Pausing replication keeps the copied data, so it is a warning, not a destructive stop. */
+.confirmPause {
+   background: var(--warning-bg-color);
+   color: var(--warning-text-color);
 }
 
 .toggle {

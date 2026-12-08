@@ -23,15 +23,21 @@ Jika hasilnya dibutuhkan segera, klik **Run now** pada pesan menunggu. Proses it
 
 ## Panel Activity
 
-Tombol mengambang di kanan bawah (sebelumnya **Exports**) sekarang bernama **Activity**. Tombol ini menampilkan jumlah proses yang berjalan, dan _waiting for backup_ bila ada yang sedang menunggu. Export yang sudah selesai, gagal, atau kedaluwarsa tidak ikut dihitung. Bila tidak ada yang berjalan, tombol hanya bertuliskan **Activity**.
+Tombol mengambang di kanan bawah (sebelumnya **Exports**) sekarang bernama **Activity**. Tombol ini menampilkan jumlah proses yang berjalan, jumlah plan yang antre replikasi (_queued_), dan _waiting for backup_ bila ada yang sedang menunggu. Export yang sudah selesai, gagal, atau kedaluwarsa tidak ikut dihitung. Bila tidak ada yang berjalan atau antre, tombol hanya bertuliskan **Activity**.
 
-Bagian atas panel merangkum jumlah proses yang berjalan, yang menunggu backup, dan export yang sedang disiapkan. Setiap daftar menampilkan 5 kartu per halaman; bila lebih, gunakan **Previous** dan **Next** di bawah daftar, sehingga panel tidak memanjang walaupun prosesnya banyak. Isi panel:
+Bagian atas panel merangkum jumlah proses yang berjalan, yang menunggu backup, plan yang antre replikasi, dan export yang sedang disiapkan. Setiap daftar menampilkan 5 kartu per halaman; bila lebih, gunakan **Previous** dan **Next** di bawah daftar, sehingga panel tidak memanjang walaupun prosesnya banyak. Isi panel:
 
 - **Server work**: daftar MinIO, katalog lampiran, index Browse, perbandingan snapshot, dan replikasi yang sedang berjalan. Setiap kartu menampilkan status (_Running_ atau _Waiting for backup_), plan, backup, lama berjalan, dan progres.
   - **Stop…** menghentikan proses setelah konfirmasi. Progres yang sudah ada dibuang. Daftar atau index yang dihentikan tidak dimulai lagi sampai **Retry** diklik.
   - **Run now** muncul pada proses yang sedang menunggu backup.
-  - Replikasi hanya ditampilkan, tanpa tombol, karena replikasi diperlakukan seperti backup.
+  - Replikasi tidak punya **Stop…**, karena replikasi diperlakukan seperti backup. Kartu replikasi punya **Pause replication…** untuk menjeda replikasi plan itu (lihat di bawah).
   - Index yang sedang ditunggu download atau restore tidak bisa dihentikan.
+- **Replication queue**: setiap plan yang salinan replikanya sedang berjalan, menunggu, berstatus uncertain, atau dijeda, sehingga antrean replikasi terlihat tanpa membuka plan satu per satu. Server menyalin satu replika dalam satu waktu. Setiap baris menampilkan:
+  - Status: _Copying_ (sedang menyalin), _Next in line_ atau _#2 in line_ (urutan antre), _Uncertain_, atau _Paused_.
+  - Jumlah salinan yang menunggu, sejak kapan menunggu, dan nama storage tujuan.
+  - **Pause replication** menjeda replikasi plan itu sehingga plan lain didahulukan. Bila plan itu sedang menyalin, panel meminta konfirmasi dulu: salinan berhenti tanpa menjadi Failed dan nanti dilanjutkan dari data yang sudah tercatat.
+  - **Resume replication** melanjutkan plan yang dijeda. Tombol ini sama dengan **Pause Replication**/**Resume Replication** di menu **⋮** halaman plan. Lihat [menjeda replikasi satu plan](/docs/replication/status-retry).
+  - Bila ada salinan _Uncertain_, tidak ada replikasi yang berjalan sampai administrator meninjaunya; panel menyebut plan mana.
 - **Exports**: export arsip di latar belakang. Yang tampil langsung hanya export yang sedang disiapkan, menunggu pembersihan, atau siap diunduh, dari yang terbaru. Export yang gagal, dibatalkan, atau kedaluwarsa dilipat di **Show earlier exports**. Riwayat ini tidak perlu dihapus manual: server menyimpan paling banyak 64 export dan membuang yang terlama yang sudah selesai saat export baru dimulai.
 
 Backup sendiri tidak tampil di panel ini. Lihat riwayat backup di halaman plan.

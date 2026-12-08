@@ -505,6 +505,154 @@ describe('ServerActivityService', () => {
 		});
 	});
 
+	describe('replicationQueue', () => {
+		type Entry = Awaited<
+			ReturnType<NonNullable<ServerActivitySources['replicationQueue']>['queue']>
+		>[number];
+		const entry = (planId: string, patch: Partial<Entry> = {}): Entry => ({
+			planId,
+			pending: 1,
+			running: 0,
+			uncertain: 0,
+			waitingSince: NOW - 120_000,
+			pausedAt: null,
+			destinationStorageIds: ['storage-b'],
+			position: null,
+			...patch,
+		});
+		const withQueue = (entries: Entry[]) => {
+			const queue = jest.fn(async () => entries);
+			return {
+				queue,
+				service: new ServerActivityService({
+					...(sources as unknown as ServerActivitySources),
+					replicationQueue: { queue },
+				}),
+			};
+		};
+
+		it('is empty when the server has no replication', async () => {
+			await expect(service.replicationQueue()).resolves.toEqual([]);
+		});
+
+		it('names each plan and destination, with the copying plan first, then the line, then held and paused plans', async () => {
+			planTitles['plan-03'] = 'Database';
+			planTitles['plan-04'] = 'Archive';
+			const { service: queued } = withQueue([
+				entry('plan-03', { position: 2, waitingSince: NOW - 600_000 }),
+				entry('plan-04', { pausedAt: NOW - 90_000, pending: 18, position: 3 }),
+				entry('plan-01', { running: 1, pending: 2, position: null }),
+				entry('plan-02', { position: 1 }),
+				entry('plan-untitled', { pending: 0, uncertain: 1, waitingSince: null }),
+			]);
+			expect(await queued.replicationQueue()).toEqual([
+				{
+					plan: { id: 'plan-01', name: 'Odoo production' },
+					state: 'copying',
+					pending: 2,
+					running: 1,
+					uncertain: 0,
+					position: null,
+					waitingMs: 120_000,
+					pausedMs: null,
+					destinations: ['Replica SFTP'],
+				},
+				expect.objectContaining({
+					plan: { id: 'plan-02', name: 'File server' },
+					state: 'waiting',
+					position: 1,
+				}),
+				expect.objectContaining({
+					plan: { id: 'plan-03', name: 'Database' },
+					state: 'waiting',
+					position: 2,
+					waitingMs: 600_000,
+				}),
+				expect.objectContaining({
+					plan: { id: 'plan-untitled', name: 'plan-untitled' },
+					state: 'uncertain',
+					waitingMs: null,
+				}),
+				// A pause wins over a place in line the store still reports.
+				expect.objectContaining({
+					plan: { id: 'plan-04', name: 'Archive' },
+					state: 'paused',
+					pending: 18,
+					position: null,
+					pausedMs: 90_000,
+				}),
+			]);
+		});
+
+		it('keeps a paused plan that is still stopping its copy paused, and never reports a negative time', async () => {
+			const { service: queued } = withQueue([
+				entry('plan-01', { running: 1, pausedAt: NOW + 5_000, waitingSince: NOW + 5_000 }),
+			]);
+			expect((await queued.replicationQueue())[0]).toMatchObject({
+				state: 'paused',
+				pausedMs: 0,
+				waitingMs: 0,
+			});
+		});
+
+		it('resolves each plan and storage once, names a gone plan by its ID and leaves out unnamed storages', async () => {
+			sources.storages.getById.mockImplementation(async (id: string) =>
+				id === 'storage-b' ? { name: 'Replica SFTP' } : id === 'storage-c' ? { name: '' } : null
+			);
+			const { service: queued } = withQueue([
+				entry('plan-gone', {
+					destinationStorageIds: ['storage-b', 'storage-c', 'storage-x'],
+					position: 1,
+				}),
+				entry('plan-02', { destinationStorageIds: ['storage-b'], position: 2 }),
+			]);
+			const items = await queued.replicationQueue();
+			expect(items.map(item => [item.plan, item.destinations])).toEqual([
+				[{ id: 'plan-gone', name: 'plan-gone' }, ['Replica SFTP']],
+				[{ id: 'plan-02', name: 'File server' }, ['Replica SFTP']],
+			]);
+			expect(sources.storages.getById.mock.calls.map(call => call[0])).toEqual([
+				'storage-b',
+				'storage-c',
+				'storage-x',
+			]);
+		});
+
+		it('names at most four destinations, and carries no storage ID, path or fingerprint', async () => {
+			sources.storages.getById.mockImplementation(async (id: string) => ({ name: `Name ${id}` }));
+			const { service: queued } = withQueue([
+				entry('plan-01', {
+					destinationStorageIds: ['s-1', 's-2', 's-3', 's-4', 's-5'],
+					position: 1,
+				}),
+			]);
+			const [item] = await queued.replicationQueue();
+			expect(item.destinations).toEqual(['Name s-1', 'Name s-2', 'Name s-3', 'Name s-4']);
+			expect(Object.keys(item).sort()).toEqual(
+				[
+					'destinations',
+					'pausedMs',
+					'pending',
+					'plan',
+					'position',
+					'running',
+					'state',
+					'uncertain',
+					'waitingMs',
+				].sort()
+			);
+			const text = JSON.stringify(item);
+			for (const value of Object.values(PRIVATE)) expect(text).not.toContain(value);
+			expect(text).not.toContain('storageId');
+		});
+
+		it('passes a failure of the queue through', async () => {
+			const { service: queued, queue } = withQueue([]);
+			queue.mockRejectedValueOnce(new Error('database is locked'));
+			await expect(queued.replicationQueue()).rejects.toThrow('database is locked');
+		});
+	});
+
 	describe('act', () => {
 		it.each([
 			'',

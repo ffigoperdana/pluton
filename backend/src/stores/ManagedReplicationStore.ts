@@ -64,6 +64,17 @@ export type ManagedReplicationDestination = {
 	actualRepositoryId: string | null;
 	createdAt: number;
 };
+/** One plan in the replication queue of the Activity panel (docs/ACTIVITY_REPLICATION_QUEUE.md). */
+export type ManagedReplicationPlanQueue = {
+	planId: string;
+	pending: number;
+	running: number;
+	uncertain: number;
+	/** When the plan's longest-waiting pending job was queued or queued again; null without one. */
+	waitingSince: number | null;
+	pausedAt: number | null;
+	destinationStorageIds: string[];
+};
 export type DestinationBinding = Omit<
 	ManagedReplicationDestination,
 	'fingerprint' | 'initState' | 'actualRepositoryId' | 'createdAt'
@@ -153,6 +164,47 @@ export class ManagedReplicationStore {
 		return !!this.sqlite
 			.prepare('DELETE FROM managed_replication_pauses WHERE plan_id=?')
 			.run(planId).changes;
+	}
+	/**
+	 * Every plan with a replica copy pending, running or uncertain, and every paused plan, for the
+	 * Activity panel. At most `limit` plans: running first, then the longest waiting.
+	 */
+	queueByPlan(limit = 100): ManagedReplicationPlanQueue[] {
+		const rows = this.sqlite
+			.prepare(
+				`WITH queue AS (
+					SELECT plan_id,
+						SUM(status='pending') AS pending,
+						SUM(status='running') AS running,
+						SUM(status='uncertain') AS uncertain,
+						MIN(CASE WHEN status='pending' THEN updated_at END) AS waiting_since
+					FROM managed_replication_jobs WHERE status IN ('pending','running','uncertain') GROUP BY plan_id
+				), plans AS (
+					SELECT plan_id FROM queue UNION SELECT plan_id FROM managed_replication_pauses
+				)
+				SELECT plans.plan_id, COALESCE(queue.pending,0) AS pending, COALESCE(queue.running,0) AS running,
+					COALESCE(queue.uncertain,0) AS uncertain, queue.waiting_since, pauses.paused_at
+				FROM plans
+				LEFT JOIN queue ON queue.plan_id=plans.plan_id
+				LEFT JOIN managed_replication_pauses pauses ON pauses.plan_id=plans.plan_id
+				ORDER BY running DESC, waiting_since IS NULL, waiting_since, plans.plan_id LIMIT ?`
+			)
+			.all(limit)
+			.map(row => decode<Omit<ManagedReplicationPlanQueue, 'destinationStorageIds'>>(row)!);
+		if (!rows.length) return [];
+		const destinations = this.sqlite
+			.prepare(
+				`SELECT DISTINCT plan_id AS planId, destination_storage_id AS storageId FROM managed_replication_jobs
+				WHERE status IN ('pending','running','uncertain') AND plan_id IN (${rows.map(() => '?').join(',')})
+				ORDER BY destination_storage_id`
+			)
+			.all(...rows.map(row => row.planId)) as { planId: string; storageId: string }[];
+		return rows.map(row => ({
+			...row,
+			destinationStorageIds: destinations
+				.filter(item => item.planId === row.planId)
+				.map(item => item.storageId),
+		}));
 	}
 	pausedAt(planId: string): number | null {
 		const row = this.sqlite
