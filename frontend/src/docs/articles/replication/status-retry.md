@@ -25,6 +25,26 @@ Contoh fiktif: backup `app-01` sukses, mirror A Completed dan mirror B Failed. N
 
 Interupsi server dapat menjadikan running sebagai uncertain. Claim yang uncertain tidak otomatis dianggap kedaluwarsa dan aman; guard sengaja menahan operasi. Tidak ada prosedur operator UI pada panduan ini untuk melepas fence tersebut. Simpan state dan eskalasi pemeriksaan ownership/proses kepada administrator/maintainer dengan bukti privat; jangan edit SQLite, lease, init state, atau melakukan unlock.
 
+## Menjeda replikasi satu plan
+
+Server hanya menjalankan satu salinan replika dalam satu waktu. Setelah giliran 24 jam sebuah salinan habis, plan lain yang sedang menunggu didahulukan. Bila replika plan lain dibutuhkan lebih cepat, jeda replikasi plan yang salinannya besar:
+
+1. Buka plan tersebut, klik menu **⋮**, lalu **Pause Replication**. Judul plan menampilkan label **Replication paused**.
+2. Salinan plan itu yang sedang berjalan berhenti dan kembali menunggu tanpa menjadi Failed. Data yang sudah tercatat di replika tetap ada. Plan lain langsung mendapat giliran.
+3. Bila sudah selesai, buka menu **⋮** lagi, lalu klik **Resume Replication**. Salinan dilanjutkan dari data yang sudah tercatat.
+
+Backup plan yang dijeda tetap berjalan sesuai jadwal; hanya salinan replikanya yang menunggu, sehingga backup tersebut menampilkan **Redundancy incomplete** sampai replikasi dilanjutkan. **Retry** pada plan yang dijeda hanya memasukkan salinan ke antrean. Salinan yang sedang menyiapkan repository tujuan untuk pertama kali tidak dihentikan di tengah persiapan; salinan itu berhenti setelah persiapan selesai, sebelum data mulai disalin.
+
+Selama plan dijeda dan masih ada salinan yang menunggu, aturan yang sama seperti saat replikasi masih berjalan tetap berlaku:
+
+- plan tidak dapat diedit atau dihapus;
+- storage utama dan storage replika plan itu tidak dapat diubah, termasuk bila dipakai plan lain;
+- backup yang salinannya menunggu tidak dapat dihapus;
+- repository tidak dapat dipindahkan;
+- **Promote Replica** ditolak.
+
+Klik **Resume Replication** dan tunggu salinan selesai sebelum melakukan perubahan tersebut. Sebaliknya, replikasi tidak dapat dijeda selama promosi replika berjalan.
+
 ## Retry yang aman
 
 1. Pastikan pekerjaan backup serta tujuan yang dimaksud benar dan tindakan pengiriman ulang memang disetujui. Periksa juga apakah primary masih tersedia.

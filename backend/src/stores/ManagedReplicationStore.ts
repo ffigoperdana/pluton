@@ -83,6 +83,8 @@ const busy = () =>
 		'Managed replication is pending, active or uncertain. Resolve it before changing or removing its resources.'
 	);
 const fullId = (value: string) => /^[a-f0-9]{64}$/.test(value);
+/** A job of a paused plan (docs/REPLICATION_PAUSE.md) stays pending and is never claimed. */
+const NOT_PAUSED = 'plan_id NOT IN (SELECT plan_id FROM managed_replication_pauses)';
 
 /** SQLite CAS, immutable bindings and an execution slot shared by every process. No timed lease takeover. */
 export class ManagedReplicationStore {
@@ -122,14 +124,41 @@ export class ManagedReplicationStore {
 			.all(backupId)
 			.map(row => decode<ManagedReplicationJob>(row)!);
 	}
-	/** Longest-waiting first: a requeued or retried job waits behind jobs already queued. */
+	/**
+	 * Longest-waiting first within a plan, so a requeued or retried job waits behind that plan's
+	 * other queued jobs. Across plans the oldest waiting job of every plan comes before the second
+	 * job of any plan, so a plan with many queued backups cannot fill the whole list.
+	 */
 	listRunnable() {
 		return this.sqlite
 			.prepare(
-				"SELECT * FROM managed_replication_jobs WHERE status='pending' ORDER BY updated_at,created_at,id LIMIT 100"
+				`SELECT j.* FROM managed_replication_jobs j JOIN (
+					SELECT id, ROW_NUMBER() OVER (PARTITION BY plan_id ORDER BY updated_at,created_at,id) AS plan_rank
+					FROM managed_replication_jobs WHERE status='pending' AND ${NOT_PAUSED}
+				) queue ON queue.id=j.id
+				ORDER BY queue.plan_rank,j.updated_at,j.created_at,j.id LIMIT 100`
 			)
 			.all()
 			.map(row => decode<ManagedReplicationJob>(row)!);
+	}
+	/** Holds the plan's jobs back from the next claim. Pausing twice keeps the first time. */
+	pausePlan(planId: string): number {
+		this.sqlite
+			.prepare('INSERT OR IGNORE INTO managed_replication_pauses(plan_id,paused_at) VALUES(?,?)')
+			.run(planId, Date.now());
+		return this.pausedAt(planId)!;
+	}
+	/** Lets the plan's jobs be claimed again; false when the plan was not paused. */
+	resumePlan(planId: string): boolean {
+		return !!this.sqlite
+			.prepare('DELETE FROM managed_replication_pauses WHERE plan_id=?')
+			.run(planId).changes;
+	}
+	pausedAt(planId: string): number | null {
+		const row = this.sqlite
+			.prepare('SELECT paused_at FROM managed_replication_pauses WHERE plan_id=?')
+			.get(planId) as { paused_at: number } | undefined;
+		return row?.paused_at ?? null;
 	}
 	getDestination(fingerprint: string) {
 		return decode<ManagedReplicationDestination>(
@@ -159,7 +188,14 @@ export class ManagedReplicationStore {
 			.get(backupId);
 	}
 	assertPlanIdle(planId: string) {
-		if (this.hasBlockingPlan(planId)) throw busy();
+		if (!this.hasBlockingPlan(planId)) return;
+		// A pause keeps the plan's jobs pending, so say how to get out of it.
+		if (this.pausedAt(planId) !== null)
+			throw new AppError(
+				409,
+				'Replication of this plan is paused while replica copies still wait. Resume Replication and let them finish before changing or removing the plan.'
+			);
+		throw busy();
 	}
 	assertBackupIdle(backupId: string) {
 		if (this.hasBlockingBackup(backupId)) throw busy();
@@ -322,7 +358,7 @@ export class ManagedReplicationStore {
 					return null;
 				const result = this.sqlite
 					.prepare(
-						"UPDATE managed_replication_jobs SET status='running',owner_token=?,attempts=attempts+1,updated_at=? WHERE id=? AND status='pending'"
+						`UPDATE managed_replication_jobs SET status='running',owner_token=?,attempts=attempts+1,updated_at=? WHERE id=? AND status='pending' AND ${NOT_PAUSED}`
 					)
 					.run(ownerToken, Date.now(), id);
 				return result.changes ? this.getById(id) : null;

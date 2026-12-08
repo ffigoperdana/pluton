@@ -68,6 +68,10 @@ export interface ManagedFailoverGuard {
  */
 export class ManagedReplicationService implements ManagedReplicationCompletionHook {
 	private readonly active = new Map<string, AbortController>();
+	/** Plan of each running job, so a pause can stop only that plan's copy. */
+	private readonly activePlans = new Map<string, string>();
+	/** When each plan last gave up the slot (turn end or pause); see `runnable`. In memory only. */
+	private readonly lastTurn = new Map<string, number>();
 	private failoverGuard?: ManagedFailoverGuard;
 	private ticking?: Promise<void>;
 	private stopping = false;
@@ -322,7 +326,7 @@ export class ManagedReplicationService implements ManagedReplicationCompletionHo
 	private async runTick(): Promise<void> {
 		// One heavy copy at a time: a failover copy-back holds the slot while it runs.
 		if (this.failoverGuard?.executing()) return;
-		for (const pending of await this.jobs.listRunnable()) {
+		for (const pending of await this.runnable()) {
 			if (this.stopping) break;
 			const token = crypto.randomBytes(32).toString('hex');
 			const job = await this.jobs.claim(pending.id, token);
@@ -335,6 +339,7 @@ export class ManagedReplicationService implements ManagedReplicationCompletionHo
 			const timer = setTimeout(() => controller.abort('timeout'), REPLICATION_PROGRESS.limitMs);
 			timer.unref();
 			this.active.set(job.id, controller);
+			this.activePlans.set(job.id, job.planId);
 			await this.project(job.backupId);
 			try {
 				const context = await this.source(job.backupId);
@@ -392,6 +397,10 @@ export class ManagedReplicationService implements ManagedReplicationCompletionHo
 					bindRepository: async id => {
 						if (!(await this.jobs.finalizeInitialization(job.destinationFingerprint, token, id)))
 							throw new ManagedReplicationError('claim-lost');
+						// A pause during initialization was not applied (see pausePlan). The destination
+						// is ready now, so stop before the long copy starts.
+						if (!controller.signal.aborted && this.jobs.pausedAt(job.planId) !== null)
+							controller.abort('paused');
 					},
 				});
 				await this.jobs.finish(job.id, token, {
@@ -416,27 +425,33 @@ export class ManagedReplicationService implements ManagedReplicationCompletionHo
 						? 'timeout'
 						: failure;
 				const destination = await this.jobs.getDestination(job.destinationFingerprint);
-				// The turn ended while the copy was still moving and every child is known to have
-				// stopped: queue the same job again instead of failing it.
+				// The turn ended, or the plan was paused, while the copy was still moving and every
+				// child is known to have stopped: queue the same job again instead of failing it.
+				const reason = controller.signal.reason;
+				const paused = reason === 'paused';
 				if (
-					code === 'timeout' &&
-					controller.signal.reason === 'timeout' &&
+					(paused || (reason === 'timeout' && job.attempts < REPLICATION_PROGRESS.turns)) &&
+					!['claim-lost', 'execution-uncertain'].includes(failure) &&
 					destination?.initState === 'ready' &&
-					job.attempts < REPLICATION_PROGRESS.turns &&
 					(await this.jobs.requeue(job.id, token))
 				) {
+					this.lastTurn.set(job.planId, Date.now());
 					serverLogger?.info(
 						{
-							event: 'managed_replication_job_requeued',
+							event: paused ? 'managed_replication_job_paused' : 'managed_replication_job_requeued',
 							...this.jobLogFields(job),
 							step:
 								(error instanceof ManagedReplicationError ? error.detail?.step : undefined) ??
 								'unrecorded',
 							durationMs: Date.now() - startedAt,
 						},
-						'Managed replication job queued again after its turn'
+						paused
+							? 'Managed replication job stopped because its plan was paused'
+							: 'Managed replication job queued again after its turn'
 					);
-					continue;
+					// End this tick: the next one orders the queue again, so the plan that just gave up
+					// the slot does not get it back through another of its own queued jobs.
+					break;
 				}
 				await this.jobs.finish(job.id, token, {
 					status:
@@ -466,9 +481,53 @@ export class ManagedReplicationService implements ManagedReplicationCompletionHo
 			} finally {
 				clearTimeout(timer);
 				this.active.delete(job.id);
+				this.activePlans.delete(job.id);
 				await this.project(job.backupId);
 			}
 		}
+	}
+
+	/**
+	 * Pending jobs, with the plans that gave up the slot most recently last. The store lists the
+	 * oldest waiting job of every plan first, so a large first copy lets every other plan's waiting
+	 * job run between its turns, however many backups of its own plan are queued. Within a plan
+	 * the store's longest-waiting order holds.
+	 */
+	private async runnable(): Promise<ManagedReplicationJob[]> {
+		const rows = await this.jobs.listRunnable();
+		const turn = (job: ManagedReplicationJob) => this.lastTurn.get(job.planId) ?? 0;
+		return [...rows].sort((a, b) => turn(a) - turn(b));
+	}
+
+	/**
+	 * Pauses the plan's replication (docs/REPLICATION_PAUSE.md). Its pending jobs wait, and a copy
+	 * of the plan that is running now stops and is queued again, keeping what Restic recorded. A
+	 * copy whose destination is not ready yet is not interrupted during initialization; it stops
+	 * as soon as the destination is bound (`bindRepository`), before the copy itself.
+	 */
+	async pausePlan(planId: string): Promise<{ pausedAt: number; stopping: boolean }> {
+		const pausedAt = await this.jobs.pausePlan(planId);
+		let stopping = false;
+		for (const [jobId, controller] of this.active) {
+			if (this.activePlans.get(jobId) !== planId || controller.signal.aborted) continue;
+			const job = await this.jobs.getById(jobId);
+			const destination = job && (await this.jobs.getDestination(job.destinationFingerprint));
+			if (destination?.initState !== 'ready') continue;
+			controller.abort('paused');
+			stopping = true;
+		}
+		return { pausedAt, stopping };
+	}
+
+	/** Lets the plan's waiting jobs run again; the next tick picks them up. */
+	async resumePlan(planId: string): Promise<boolean> {
+		const resumed = await this.jobs.resumePlan(planId);
+		if (resumed) void this.tick().catch(() => undefined);
+		return resumed;
+	}
+
+	pausedAt(planId: string): number | null {
+		return this.jobs.pausedAt(planId);
 	}
 
 	async retryFailed(backupId: string, replicationId?: string): Promise<void> {

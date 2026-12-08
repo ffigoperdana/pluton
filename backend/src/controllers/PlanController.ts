@@ -243,6 +243,42 @@ export class PlanController {
 		}
 	}
 
+	async pauseReplication(req: Request, res: Response): Promise<void> {
+		try {
+			const result = await this.planService.pauseReplication(req.params.id);
+			res.status(200).json({
+				success: true,
+				result,
+				message: result.stopping
+					? 'Replication paused. The running copy stops and continues from its recorded data on Resume.'
+					: 'Replication paused.',
+			});
+		} catch (error: unknown) {
+			const appError = error as AppError;
+			res.status(appError.statusCode || 500).json({
+				success: false,
+				error: appError.message || 'Failed to pause replication',
+			});
+		}
+	}
+
+	async resumeReplication(req: Request, res: Response): Promise<void> {
+		try {
+			const result = await this.planService.resumeReplication(req.params.id);
+			res.status(200).json({
+				success: true,
+				result,
+				message: result.resumed ? 'Replication resumed.' : 'Replication was not paused.',
+			});
+		} catch (error: unknown) {
+			const appError = error as AppError;
+			res.status(appError.statusCode || 500).json({
+				success: false,
+				error: appError.message || 'Failed to resume replication',
+			});
+		}
+	}
+
 	async resumeBackup(req: Request, res: Response): Promise<void> {
 		try {
 			if (!req.params.id) {

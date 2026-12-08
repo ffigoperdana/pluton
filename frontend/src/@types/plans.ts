@@ -234,6 +234,8 @@ export type Plan = {
    backups: Backup[];
    backupChart?: BackupChartPoint[];
    restores?: RestoreSlim[];
+   /** When the plan's replication was paused (ms); null or absent when it runs. */
+   replicationPausedAt?: number | null;
 };
 
 export interface NewPlanSettings {

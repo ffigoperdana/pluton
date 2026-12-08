@@ -2,6 +2,10 @@
 
 Halaman ini merangkum fitur yang ada pada source saat panduan ditulis. Halaman ini bukan feed rilis live atau bukti bahwa source tersebut sudah terpasang di suatu server.
 
+## Menjeda replikasi per plan
+
+Replikasi satu plan kini dapat dijeda dari menu **⋮** di halaman plan dengan **Pause Replication**, lalu dilanjutkan dengan **Resume Replication**. Salinan yang sedang berjalan berhenti tanpa menjadi Failed dan dilanjutkan dari data yang sudah tercatat di replika. Backup plan itu tetap berjalan. Selain itu, setelah giliran 24 jam sebuah salinan besar habis, plan lain yang menunggu kini didahulukan. Sebelumnya plan baru tetap menunggu sampai salinan pertama plan besar selesai, karena plan besar itu punya antrean job untuk setiap backup-nya. Lihat [menjeda replikasi satu plan](/docs/replication/status-retry).
+
 ## Replikasi pertama yang lebih dari 24 jam
 
 Salinan pertama plan besar ke replika S3 tidak lagi gagal setiap 24 jam. Sebelumnya job replikasi yang masih menyalin dihentikan tepat 24 jam dan berstatus **Failed** (`timeout`), lalu antrean pindah ke backup berikutnya dan job yang gagal perlu di-Retry satu per satu. Data yang sudah terkirim memang tidak hilang, tetapi tampilannya seolah-olah salinan dimulai ulang. Kini 24 jam adalah satu giliran: job yang masih bergerak masuk antrean lagi di belakang job lain dan lanjut otomatis, tanpa mengirim ulang data yang sudah tercatat di replika. Replikasi plan lain tetap mendapat giliran di antaranya. Job baru gagal dengan `timeout` setelah 14 giliran. Mulai giliran kedua, panel **Activity** menampilkan nomor gilirannya. Job yang sudah gagal dengan `timeout` sebelum perubahan ini tetap perlu di-Retry. Lihat [status dan retry replika](/docs/replication/status-retry).

@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useParams, useSearchParams } from 'react-router';
+import { toast } from 'react-toastify';
 import PageHeader from '../../components/common/PageHeader/PageHeader';
 import Icon from '../../components/common/Icon/Icon';
 import EditPlan from '../../components/Plan/EditPlan/EditPlan';
@@ -22,6 +23,7 @@ import { useExclusiveMenu } from '../../hooks/useExclusiveMenu';
 import { PlanVerifiedResult } from '../..';
 import { getBackupIconName } from '../../utils';
 import { agentRepositoryCanMove } from '../../utils/agentRepository';
+import { useSetPlanReplicationPaused } from '../../services/plans';
 
 const PlanSingle = () => {
    const { open: showMoreOptions, setOpen: setShowMoreOptions, ref: moreOptionsRef } = useExclusiveMenu<HTMLDivElement>();
@@ -29,6 +31,7 @@ const PlanSingle = () => {
    const [showRepoRepair, setShowRepoRepair] = useState('');
    const [showRelocationModal, setShowRelocationModal] = useState(false);
    const [showPromotionModal, setShowPromotionModal] = useState(false);
+   const replicationPause = useSetPlanReplicationPaused();
    const { id } = useParams();
 
    const EditPlanModal = useComponentOverride('EditPlan', EditPlan);
@@ -85,6 +88,27 @@ const PlanSingle = () => {
       const movableRepository = remoteManaged && agentRepositoryCanMove(plan.storage?.type);
       // Stage 4: a managed plan with a replica can promote it to primary (server enforces the rest).
       const promotableReplica = remoteManaged && !!settings.replication?.enabled && (settings.replication?.storages?.length || 0) > 0;
+      // docs/REPLICATION_PAUSE.md: a paused plan's replication waits; Resume stays available even
+      // when replication was turned off after the pause.
+      const replicationPaused = !!plan.replicationPausedAt;
+      const replicationPausable = remoteManaged && !!settings.replication?.enabled;
+      const toggleReplication = () => {
+         const paused = !replicationPaused;
+         setShowMoreOptions(false);
+         toast.promise(replicationPause.mutateAsync({ id: plan.id, paused }), {
+            pending: paused ? 'Pausing replication...' : 'Resuming replication...',
+            success: {
+               render({ data }: { data?: { message?: string } }) {
+                  return data?.message || (paused ? 'Replication paused.' : 'Replication resumed.');
+               },
+            },
+            error: {
+               render({ data }: { data?: { message?: string } }) {
+                  return `Failed to ${paused ? 'pause' : 'resume'} replication. ${data?.message || 'Unknown Error.'}`;
+               },
+            },
+         });
+      };
 
       return (
          <div className={classes.planSingle}>
@@ -100,6 +124,15 @@ const PlanSingle = () => {
                      {!isActive && (
                         <span className="label warn">
                            <Icon size={14} type={'pause'} color="var(--warning-text-color)" /> Paused
+                        </span>
+                     )}
+                     {replicationPaused && (
+                        <span
+                           className="label warn"
+                           data-tooltip-id="appTooltip"
+                           data-tooltip-content="Backups still run. New replica copies wait until replication is resumed."
+                        >
+                           <Icon size={14} type={'mirrors'} color="var(--warning-text-color)" /> Replication paused
                         </span>
                      )}
                      {verified?.hasError && (
@@ -194,6 +227,12 @@ const PlanSingle = () => {
                                        }}
                                     >
                                        <Icon size={14} type="mirrors" /> Promote Replica
+                                    </li>
+                                 )}
+                                 {(replicationPausable || replicationPaused) && (
+                                    <li className={classes.actionBtn} onClick={toggleReplication}>
+                                       <Icon size={14} type={replicationPaused ? 'resume' : 'pause'} />{' '}
+                                       {replicationPaused ? 'Resume Replication' : 'Pause Replication'}
                                     </li>
                                  )}
                                  <li

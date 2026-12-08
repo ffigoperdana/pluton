@@ -350,6 +350,67 @@ describe('PlanController', () => {
 		});
 	});
 
+	describe('pauseReplication', () => {
+		it('pauses the plan replication and says when the running copy stops', async () => {
+			mockRequest.params = { id: 'plan-1' };
+			mockPlanService.pauseReplication.mockResolvedValue({ pausedAt: 1_000, stopping: true });
+
+			await planController.pauseReplication(mockRequest as Request, mockResponse as Response);
+
+			expect(mockPlanService.pauseReplication).toHaveBeenCalledWith('plan-1');
+			expect(mockStatus).toHaveBeenCalledWith(200);
+			expect(mockJson).toHaveBeenCalledWith({
+				success: true,
+				result: { pausedAt: 1_000, stopping: true },
+				message: expect.stringContaining('continues from its recorded data on Resume'),
+			});
+		});
+
+		it('returns the refusal status and message', async () => {
+			mockRequest.params = { id: 'plan-1' };
+			mockPlanService.pauseReplication.mockRejectedValue(
+				new AppError(
+					409,
+					'Only a Managed Agent backup plan with replication enabled can pause its replication.'
+				)
+			);
+
+			await planController.pauseReplication(mockRequest as Request, mockResponse as Response);
+
+			expect(mockStatus).toHaveBeenCalledWith(409);
+			expect(mockJson).toHaveBeenCalledWith({
+				success: false,
+				error:
+					'Only a Managed Agent backup plan with replication enabled can pause its replication.',
+			});
+		});
+	});
+
+	describe('resumeReplication', () => {
+		it.each([
+			[true, 'Replication resumed.'],
+			[false, 'Replication was not paused.'],
+		])('resumes the plan replication (resumed: %s)', async (resumed, message) => {
+			mockRequest.params = { id: 'plan-1' };
+			mockPlanService.resumeReplication.mockResolvedValue({ resumed });
+
+			await planController.resumeReplication(mockRequest as Request, mockResponse as Response);
+
+			expect(mockPlanService.resumeReplication).toHaveBeenCalledWith('plan-1');
+			expect(mockJson).toHaveBeenCalledWith({ success: true, result: { resumed }, message });
+		});
+
+		it('returns 404 for an unknown plan', async () => {
+			mockRequest.params = { id: 'missing' };
+			mockPlanService.resumeReplication.mockRejectedValue(new AppError(404, 'Plan not found'));
+
+			await planController.resumeReplication(mockRequest as Request, mockResponse as Response);
+
+			expect(mockStatus).toHaveBeenCalledWith(404);
+			expect(mockJson).toHaveBeenCalledWith({ success: false, error: 'Plan not found' });
+		});
+	});
+
 	describe('resumeBackup', () => {
 		it('should successfully resume backup', async () => {
 			mockRequest.params = { id: 'plan-1' };

@@ -84,6 +84,8 @@ function fixture() {
 		getDestination: jest.fn(fp => destinations.get(fp)),
 		beginInitialization: jest.fn(() => true),
 		finalizeInitialization: jest.fn(() => true),
+		// The plan is never paused here (docs/REPLICATION_PAUSE.md).
+		pausedAt: jest.fn(() => null),
 		finish: jest.fn((id, _token, result) => {
 			Object.assign(rows.find(row => row.id === id), { ...result, lastErrorCode: result.failureCode });
 			return true;

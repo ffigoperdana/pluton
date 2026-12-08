@@ -135,7 +135,10 @@ export class PrimaryPromotionService {
 
 	constructor(
 		private readonly store: PrimaryPromotionStore,
-		private readonly jobs: Pick<ManagedReplicationStore, 'listByBackup' | 'getDestination'>,
+		private readonly jobs: Pick<
+			ManagedReplicationStore,
+			'listByBackup' | 'getDestination' | 'pausedAt'
+		>,
 		private readonly backups: Pick<BackupStore, 'getById'>,
 		private readonly plans: Pick<PlanStore, 'getById' | 'hasActiveBackups'>,
 		private readonly repositories: Pick<RemoteManagedRepositoryStore, 'getByPlanId'>,
@@ -219,6 +222,9 @@ export class PrimaryPromotionService {
 			throw new AppError(409, 'Promotion supports plans with exactly one enabled replica.');
 		const replica = replication.storages.find(item => item.replicationId === input.replicationId);
 		if (!replica) throw new NotFoundError('Replica not found in this plan.');
+		// A paused plan's copies never catch up, so the promotion would wait forever.
+		if (this.jobs.pausedAt(plan.id) !== null)
+			throw new AppError(409, 'Resume Replication of this plan before promoting its replica.');
 		const state = await this.replicaState(plan, replica);
 		if (this.exportsBusy(plan.id))
 			throw new AppError(
