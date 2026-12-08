@@ -29,9 +29,9 @@ Interupsi server dapat menjadikan running sebagai uncertain. Claim yang uncertai
 
 Server hanya menjalankan satu salinan replika dalam satu waktu. Setelah giliran 24 jam sebuah salinan habis, plan lain yang sedang menunggu didahulukan. Bila replika plan lain dibutuhkan lebih cepat, jeda replikasi plan yang salinannya besar:
 
-1. Buka plan tersebut, klik menu **⋮**, lalu **Pause Replication**. Judul plan menampilkan label **Replication paused**.
+1. Buka plan tersebut, klik menu **⋮**, lalu **Pause Replication**. Judul plan menampilkan label **Replication paused**. Cara lain: buka panel **Activity** di kanan bawah. Bagian **Replication queue** menampilkan semua plan yang antre replikasi beserta urutannya; klik **Pause replication** pada plan itu.
 2. Salinan plan itu yang sedang berjalan berhenti dan kembali menunggu tanpa menjadi Failed. Data yang sudah tercatat di replika tetap ada. Plan lain langsung mendapat giliran.
-3. Bila sudah selesai, buka menu **⋮** lagi, lalu klik **Resume Replication**. Salinan dilanjutkan dari data yang sudah tercatat.
+3. Bila sudah selesai, buka menu **⋮** lagi, lalu klik **Resume Replication**, atau klik **Resume replication** pada plan itu di panel **Activity**. Salinan dilanjutkan dari data yang sudah tercatat.
 
 Backup plan yang dijeda tetap berjalan sesuai jadwal; hanya salinan replikanya yang menunggu, sehingga backup tersebut menampilkan **Redundancy incomplete** sampai replikasi dilanjutkan. **Retry** pada plan yang dijeda hanya memasukkan salinan ke antrean. Salinan yang sedang menyiapkan repository tujuan untuk pertama kali tidak dihentikan di tengah persiapan; salinan itu berhenti setelah persiapan selesai, sebelum data mulai disalin.
 

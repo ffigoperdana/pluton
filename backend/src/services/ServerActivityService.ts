@@ -2,7 +2,10 @@ import { AppError, NotFoundError } from '../utils/AppError';
 import type { MinioObjectActivity } from './MinioObjectService';
 import type { AttachmentCatalogActivity } from './AttachmentCatalogService';
 import type { RecoveryActivity } from './RemoteRepositoryRecoveryService';
-import type { ManagedReplicationJob } from '../stores/ManagedReplicationStore';
+import type {
+	ManagedReplicationJob,
+	ManagedReplicationPlanQueue,
+} from '../stores/ManagedReplicationStore';
 
 /**
  * The long reads this server runs on repositories, apart from backups, for the
@@ -32,6 +35,24 @@ export type ServerActivity = {
 	canRunNow: boolean;
 };
 
+/**
+ * One plan in the replication queue (docs/ACTIVITY_REPLICATION_QUEUE.md): its copies that wait,
+ * run or are uncertain, its place in line and whether it is paused. Storage names only, no path.
+ */
+export type ReplicationQueueItem = {
+	plan: { id: string; name: string };
+	/** `paused` wins over the others; `uncertain`: none of its copies runs and one is uncertain. */
+	state: 'copying' | 'waiting' | 'uncertain' | 'paused';
+	pending: number;
+	running: number;
+	uncertain: number;
+	/** Place in line of a waiting plan (1 runs next); null when copying, paused or not waiting. */
+	position: number | null;
+	waitingMs: number | null;
+	pausedMs: number | null;
+	destinations: string[];
+};
+
 export type ServerActivitySources = {
 	minio?: {
 		activity(): MinioObjectActivity[];
@@ -47,6 +68,9 @@ export type ServerActivitySources = {
 	};
 	prepared?: { drop(backupId: string): void };
 	replication?: { listRunning(limit?: number): ManagedReplicationJob[] };
+	replicationQueue?: {
+		queue(): Promise<(ManagedReplicationPlanQueue & { position: number | null })[]>;
+	};
 	backups: { getById(id: string): Promise<{ planId?: string | null } | null> };
 	plans: { getById(id: string): Promise<{ id: string; title?: string | null } | null> };
 	storages: { getById(id: string): Promise<{ name?: string | null } | null> };
@@ -66,13 +90,20 @@ const bytes = (value: number) => {
 };
 
 const ACTION_ID = /^(minio|attachment|recovery):[A-Za-z0-9-]{8,64}$/;
+const QUEUE_ORDER: Record<ReplicationQueueItem['state'], number> = {
+	copying: 0,
+	waiting: 1,
+	uncertain: 2,
+	paused: 3,
+};
 
 export class ServerActivityService {
 	constructor(private readonly sources: ServerActivitySources) {}
 
-	async list(): Promise<ServerActivity[]> {
+	/** Looks each plan up once per list. */
+	private planResolver() {
 		const plans = new Map<string, Promise<{ id: string; name: string } | null>>();
-		const planOf = (planId?: string | null) => {
+		return (planId?: string | null) => {
 			if (!planId) return Promise.resolve(null);
 			let plan = plans.get(planId);
 			if (!plan) {
@@ -84,6 +115,10 @@ export class ServerActivityService {
 			}
 			return plan;
 		};
+	}
+
+	async list(): Promise<ServerActivity[]> {
+		const planOf = this.planResolver();
 		const planOfBackup = async (backupId?: string) =>
 			backupId
 				? planOf((await this.sources.backups.getById(backupId).catch(() => null))?.planId ?? null)
@@ -201,6 +236,62 @@ export class ServerActivityService {
 			);
 
 		return Promise.all(items);
+	}
+
+	/**
+	 * The replication queue per plan (docs/ACTIVITY_REPLICATION_QUEUE.md): copying first, then the
+	 * waiting plans in line, then plans held by an uncertain copy, then paused plans.
+	 */
+	async replicationQueue(): Promise<ReplicationQueueItem[]> {
+		if (!this.sources.replicationQueue) return [];
+		const planOf = this.planResolver();
+		const storages = new Map<string, Promise<string | null>>();
+		const storageName = (id: string) => {
+			let name = storages.get(id);
+			if (!name) {
+				name = this.sources.storages
+					.getById(id)
+					.then(value => value?.name || null)
+					.catch(() => null);
+				storages.set(id, name);
+			}
+			return name;
+		};
+		const now = Date.now();
+		const entries = await this.sources.replicationQueue.queue();
+		const items = await Promise.all(
+			entries.map(async (entry): Promise<ReplicationQueueItem> => {
+				const [plan, names] = await Promise.all([
+					planOf(entry.planId),
+					Promise.all(entry.destinationStorageIds.slice(0, 4).map(storageName)),
+				]);
+				const paused = entry.pausedAt !== null;
+				return {
+					plan: plan || { id: entry.planId, name: entry.planId },
+					state: paused
+						? 'paused'
+						: entry.running
+							? 'copying'
+							: entry.uncertain
+								? 'uncertain'
+								: 'waiting',
+					pending: entry.pending,
+					running: entry.running,
+					uncertain: entry.uncertain,
+					position: paused || entry.running ? null : entry.position,
+					waitingMs: entry.waitingSince === null ? null : Math.max(0, now - entry.waitingSince),
+					pausedMs: entry.pausedAt === null ? null : Math.max(0, now - entry.pausedAt),
+					destinations: names.filter((name): name is string => !!name),
+				};
+			})
+		);
+		return items.sort(
+			(a, b) =>
+				QUEUE_ORDER[a.state] - QUEUE_ORDER[b.state] ||
+				(a.position ?? Infinity) - (b.position ?? Infinity) ||
+				(b.waitingMs ?? -1) - (a.waitingMs ?? -1) ||
+				(b.pausedMs ?? 0) - (a.pausedMs ?? 0)
+		);
 	}
 
 	/** Stops a read, or lets it run while a backup uses its storage server. */

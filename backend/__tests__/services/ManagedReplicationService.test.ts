@@ -42,6 +42,12 @@ function fixture() {
 		finish: jest.fn((id, token, result) => { const row = rows.find(row => row.id === id); if (row.ownerToken !== token || row.status !== 'running') return false; Object.assign(row, { ...result, lastErrorCode: result.failureCode, verifiedAt: result.status === 'completed' ? Date.now() : null }); return true; }),
 		retry: jest.fn(id => { const row = rows.find(row => row.id === id); if (['failed', 'cancelled'].includes(row?.status)) { row.status = 'pending'; return true; } return false; }),
 		requeue: jest.fn((id, token) => { const row = rows.find(row => row.id === id); if (row?.ownerToken !== token || row.status !== 'running') return false; Object.assign(row, { status: 'pending', ownerToken: null, lastErrorCode: null }); return true; }),
+		// The store's per-plan summary of these rows (docs/ACTIVITY_REPLICATION_QUEUE.md).
+		queueByPlan: jest.fn(() => [...new Set([...rows.map(row => row.planId), ...paused.keys()])].map(planId => {
+			const own = rows.filter(row => row.planId === planId);
+			const of = (status: string) => own.filter(row => row.status === status).length;
+			return { planId, pending: of('pending'), running: of('running'), uncertain: of('uncertain'), waitingSince: of('pending') ? 1 : null, pausedAt: paused.get(planId) ?? null, destinationStorageIds: [] };
+		})),
 	};
 	const backups: any = { getById: jest.fn(() => backup), getAll: jest.fn(() => [backup]), update: jest.fn((id, patch) => { Object.assign(backup, patch); return backup; }) };
 	const plans: any = { getById: jest.fn(() => plan), getAll: jest.fn(() => []) };
@@ -321,9 +327,33 @@ describe('Managed Agent server replication', () => {
 			await runTurnToLimit(f);
 			// The turn ends the tick, so the same plan's next job is not claimed in that loop.
 			expect(f.jobs.claim.mock.calls.map(call => call[0])).toEqual([f.rows[0].id]);
+			// Activity shows the other plan next in line.
+			expect((await f.service.queue()).map(({ planId, position }) => [planId, position])).toEqual([['plan-01', 2], ['plan-02', 1]]);
 			await f.service.tick();
 			expect(f.jobs.claim.mock.calls.map(call => call[0])).toEqual([f.rows[0].id, 'job-other-plan', f.rows[0].id, 'job-same-plan']);
 		} finally { jest.useRealTimers(); }
+	});
+	it('lists the queue per plan with each waiting plan\'s place in line, never for a copying or paused plan', async () => {
+		const f = fixture(); await f.service.enqueueBackup('backup-01');
+		queueOther(f, 'job-same-plan', 'plan-01');
+		queueOther(f, 'job-plan-02', 'plan-02');
+		queueOther(f, 'job-plan-03', 'plan-03');
+		const line = async () => (await f.service.queue()).map(({ planId, position }) => [planId, position]);
+		expect(await line()).toEqual([['plan-01', 1], ['plan-02', 2], ['plan-03', 3]]);
+		const copy = blockingCopy(f);
+		const tick = f.service.tick(); await copy.copying;
+		// The copying plan has no place in line, even with more of its copies waiting.
+		expect(await f.service.queue()).toEqual([
+			expect.objectContaining({ planId: 'plan-01', running: 1, pending: 1, position: null }),
+			expect.objectContaining({ planId: 'plan-02', position: 1 }),
+			expect.objectContaining({ planId: 'plan-03', position: 2 }),
+		]);
+		await f.service.pausePlan('plan-02');
+		expect(await line()).toEqual([['plan-01', null], ['plan-02', null], ['plan-03', 1]]);
+		expect((await f.service.queue())[1]).toMatchObject({ pausedAt: expect.any(Number) });
+		// Listing the queue claims nothing.
+		expect(f.jobs.claim).toHaveBeenCalledTimes(1);
+		copy.release(); await tick;
 	});
 	it('keeps uncertain child termination fenced even when the operation timed out', async () => {
 		const f = fixture(); await f.service.enqueueBackup('backup-01');

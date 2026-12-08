@@ -4,8 +4,12 @@ import {
    ServerActivityError,
    actOnServerActivity,
    activityElapsed,
+   fetchActivityOverview,
    fetchServerActivity,
+   parseReplicationQueue,
    parseServerActivity,
+   setReplicationPaused,
+   type ReplicationQueueItem,
    type ServerActivity,
 } from '../src/utils/serverActivity.ts';
 
@@ -249,6 +253,120 @@ test('passes a refused action through with the server message and status', async
             assert.equal(error.message, 'Server activity is unavailable.');
             return true;
          });
+      },
+   );
+});
+
+const queued: ReplicationQueueItem = {
+   plan: { id: 'plan-02', name: 'Example files' },
+   state: 'waiting',
+   pending: 18,
+   running: 0,
+   uncertain: 0,
+   position: 1,
+   waitingMs: 3_600_000,
+   pausedMs: null,
+   destinations: ['Replica SFTP', 'Replica S3'],
+};
+const queueBody = (replication: unknown) => ({ success: true, result: { items: [], replication } });
+
+test('accepts a verified replication queue, an unreadable one, and none from an older server', () => {
+   const paused: ReplicationQueueItem = { ...queued, state: 'paused', position: null, waitingMs: null, pausedMs: 0, destinations: [] };
+   assert.deepEqual(parseReplicationQueue(queueBody([queued, paused])), [queued, paused]);
+   for (const state of ['copying', 'waiting', 'uncertain', 'paused'] as const)
+      assert.equal(parseReplicationQueue(queueBody([{ ...queued, state }]))?.[0].state, state);
+   assert.deepEqual(parseReplicationQueue(queueBody([])), []);
+   assert.equal(parseReplicationQueue(queueBody(null)), null);
+   assert.deepEqual(parseReplicationQueue(body([])), []);
+   // Bounds are inclusive.
+   const longest = { ...queued, plan: { id: 'p'.repeat(128), name: 'n'.repeat(200) }, destinations: Array(4).fill('d'.repeat(200)) };
+   assert.deepEqual(parseReplicationQueue(queueBody([longest])), [longest]);
+   assert.equal(parseReplicationQueue(queueBody(Array.from({ length: 100 }, () => queued)))?.length, 100);
+});
+
+test('refuses a replication queue that does not match the contract', () => {
+   const refused: unknown[] = [
+      queueBody('none'),
+      queueBody({}),
+      queueBody(Array.from({ length: 101 }, () => queued)),
+      queueBody([null]),
+      queueBody([{ ...queued, plan: null }]),
+      queueBody([{ ...queued, plan: { id: '', name: 'Example' } }]),
+      queueBody([{ ...queued, plan: { id: 'p'.repeat(129), name: 'Example' } }]),
+      queueBody([{ ...queued, plan: { id: 'plan-02', name: 'Example\napp' } }]),
+      queueBody([{ ...queued, state: 'running' }]),
+      queueBody([{ ...queued, pending: -1 }]),
+      queueBody([{ ...queued, running: 1.5 }]),
+      queueBody([{ ...queued, uncertain: '0' }]),
+      queueBody([{ ...queued, position: 0 }]),
+      queueBody([{ ...queued, position: undefined }]),
+      queueBody([{ ...queued, waitingMs: -5 }]),
+      queueBody([{ ...queued, pausedMs: undefined }]),
+      queueBody([{ ...queued, destinations: 'Replica SFTP' }]),
+      queueBody([{ ...queued, destinations: Array(5).fill('Replica') }]),
+      queueBody([{ ...queued, destinations: ['Replica\u0000SFTP'] }]),
+      queueBody([{ ...queued, destinations: [42] }]),
+   ];
+   for (const value of refused)
+      assert.throws(
+         () => parseReplicationQueue(value),
+         (error: unknown) => error instanceof ServerActivityError && /could not be verified/.test(error.message),
+         JSON.stringify(value),
+      );
+});
+
+test('reads server work and the replication queue in one request', async () => {
+   await withFetch(
+      () => Response.json({ success: true, result: { items: [paused], replication: [queued] } }),
+      async (calls) => {
+         assert.deepEqual(await fetchActivityOverview(api), { items: [paused], replication: [queued] });
+         assert.equal(calls.length, 1);
+         assert.equal(calls[0].url, `${api}/activity`);
+         assert.equal(calls[0].options?.credentials, 'include');
+         assert.equal(calls[0].options?.cache, 'no-store');
+      },
+   );
+   // One unverified part refuses the whole answer.
+   await withFetch(
+      () => Response.json({ success: true, result: { items: [paused], replication: [{ ...queued, state: 'x' }] } }),
+      async () => {
+         await assert.rejects(fetchActivityOverview(api), /could not be verified/);
+      },
+   );
+});
+
+test('pauses or resumes the replication of one plan through its plan action', async () => {
+   let answer = () =>
+      Response.json({ success: true, message: 'Replication paused. The running copy stops and continues from its recorded data on Resume.' });
+   await withFetch(
+      () => answer(),
+      async (calls) => {
+         assert.equal(
+            await setReplicationPaused(api, 'plan/02 a', true),
+            'Replication paused. The running copy stops and continues from its recorded data on Resume.',
+         );
+         assert.equal(calls[0].url, `${api}/plans/plan%2F02%20a/action/replication-pause`);
+         assert.equal(calls[0].options?.method, 'POST');
+         assert.equal(calls[0].options?.credentials, 'include');
+         answer = () => Response.json({ success: true });
+         assert.equal(await setReplicationPaused(api, 'plan-02', false), 'Replication resumed.');
+         assert.equal(calls[1].url, `${api}/plans/plan-02/action/replication-resume`);
+         answer = () => Response.json({ success: false });
+         await assert.rejects(setReplicationPaused(api, 'plan-02', true), /did not confirm/);
+         answer = () =>
+            Response.json(
+               { success: false, error: 'Finish or cancel the replica promotion of this plan before pausing its replication.' },
+               { status: 409 },
+            );
+         await assert.rejects(setReplicationPaused(api, 'plan-02', true), (error: unknown) => {
+            assert.ok(error instanceof ServerActivityError);
+            assert.equal(error.status, 409);
+            assert.match(error.message, /replica promotion/);
+            return true;
+         });
+         const before = calls.length;
+         for (const planId of ['', 'p'.repeat(129), 'plan\n02']) await assert.rejects(setReplicationPaused(api, planId, true), /Select one plan/);
+         assert.equal(calls.length, before);
       },
    );
 });

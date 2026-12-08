@@ -8,7 +8,15 @@ import ReliableDownload from '../../Plan/Backups/ReliableDownload';
 import { reliableActive } from '../../../utils/reliableDownload';
 import { downloadBytes } from '../../../utils/downloadProgress';
 import { API_URL } from '../../../utils/constants';
-import { actOnServerActivity, activityElapsed, fetchServerActivity, type ServerActivity } from '../../../utils/serverActivity';
+import {
+   actOnServerActivity,
+   activityElapsed,
+   fetchActivityOverview,
+   setReplicationPaused,
+   type ActivityOverview,
+   type ReplicationQueueItem,
+   type ServerActivity,
+} from '../../../utils/serverActivity';
 import { ACTIVITY_ICONS, activityPage, exportStatus, splitExports, type ActivityPage, type ActivityTone } from '../../../utils/activityView';
 import styles from './ExportActivity.module.scss';
 
@@ -40,9 +48,52 @@ const Pager = ({ label, view, onPage }: { label: string; view: ActivityPage; onP
       </nav>
    ) : null;
 
+const copies = (value: number) => `${value} ${value === 1 ? 'copy' : 'copies'}`;
+const QUEUE_PILL: Record<ReplicationQueueItem['state'], { tone: ActivityTone; icon: string }> = {
+   copying: { tone: 'running', icon: 'loading' },
+   waiting: { tone: 'muted', icon: 'clock' },
+   uncertain: { tone: 'attention', icon: 'error' },
+   paused: { tone: 'waiting', icon: 'pause' },
+};
+
+/** What one plan in the replication queue is doing, in words (docs/ACTIVITY_REPLICATION_QUEUE.md). */
+function queueText(entry: ReplicationQueueItem) {
+   const to = entry.destinations.length ? ` · to ${entry.destinations.join(', ')}` : '';
+   const waiting = entry.waitingMs !== null ? ` for ${activityElapsed(entry.waitingMs)}` : '';
+   if (entry.state === 'copying')
+      return {
+         pill: 'Copying',
+         meta: `Copying now${entry.pending ? ` · ${entry.pending} more ${entry.pending === 1 ? 'copy' : 'copies'} waiting` : ''}${to}`,
+         progress: 'Runs in turns of up to 24 h. When a turn ends, the next plan in line goes first.',
+      };
+   if (entry.state === 'paused')
+      return {
+         pill: 'Paused',
+         meta: `Paused ${activityElapsed(entry.pausedMs ?? 0)} ago${entry.pending ? ` · ${copies(entry.pending)} waiting` : ''}${to}`,
+         progress: 'Its copies wait and other plans go first. Resume continues from the data already in the replica.',
+      };
+   if (entry.state === 'uncertain')
+      return {
+         pill: 'Uncertain',
+         meta: `${copies(entry.uncertain)} uncertain${entry.pending ? ` · ${copies(entry.pending)} waiting` : ''}${to}`,
+         progress: 'No replica copy runs until an administrator reviews the uncertain copy.',
+      };
+   return {
+      pill: entry.position === 1 ? 'Next in line' : entry.position ? `#${entry.position} in line` : 'Waiting',
+      meta: `${copies(entry.pending)} waiting${waiting}${to}`,
+      progress:
+         entry.position === 1
+            ? 'Runs next, when the current copy finishes or its turn ends.'
+            : entry.position
+              ? `Waits for ${entry.position - 1} ${entry.position === 2 ? 'plan' : 'plans'} ahead of it.`
+              : 'Waits for its turn.',
+   };
+}
+
 /**
  * The Activity button: what the server is reading from repositories apart from backups
- * (docs/BACKUP_PRIORITY.md), and the background exports of this session owner.
+ * (docs/BACKUP_PRIORITY.md), the replication queue per plan with Pause and Resume
+ * (docs/ACTIVITY_REPLICATION_QUEUE.md), and the background exports of this session owner.
  */
 export default function ExportActivity() {
    const { jobs, error, checking, manager } = useExportActivity();
@@ -52,28 +103,119 @@ export default function ExportActivity() {
    const [busy, setBusy] = useState<string>();
    const [actionError, setActionError] = useState('');
    const [showEarlier, setShowEarlier] = useState(false);
-   const [pages, setPages] = useState({ server: 1, current: 1, earlier: 1 });
+   const [confirmPause, setConfirmPause] = useState<string>();
+   const [queueNotice, setQueueNotice] = useState<{ text: string; failed: boolean }>();
+   const [pages, setPages] = useState({ server: 1, queue: 1, current: 1, earlier: 1 });
    const turn = (list: keyof typeof pages) => (page: number) => setPages((value) => ({ ...value, [list]: page }));
    const client = useQueryClient();
-   const server = useQuery<ServerActivity[], Error>({
+   const server = useQuery<ActivityOverview, Error>({
       queryKey: ['server-activity'],
-      queryFn: ({ signal }) => fetchServerActivity(API_URL, signal),
+      queryFn: ({ signal }) => fetchActivityOverview(API_URL, signal),
       retry: false,
       refetchInterval: open ? 3000 : 15_000,
       refetchIntervalInBackground: false,
       refetchOnWindowFocus: true,
    });
-   const activities = server.data || [];
+   const activities = server.data?.items || [];
+   // null: the server could not read the queue; undefined: not loaded yet.
+   const queue = server.data ? server.data.replication : undefined;
+   const queued = (queue || []).filter((entry) => entry.state === 'waiting').length;
+   const held = (queue || []).find((entry) => entry.uncertain > 0);
    const item = jobs.find((value) => value.job.id === selected);
    const exports = splitExports(jobs);
    const serverView = activityPage(activities, pages.server);
+   const queueView = activityPage(queue || [], pages.queue);
    const currentView = activityPage(exports.current, pages.current);
    const earlierView = activityPage(exports.earlier, pages.earlier);
    // Finished exports are history, not work: they never count as running.
    const exportCount = jobs.filter(({ job }) => reliableActive(job) || job.cleanupPending).length;
    const count = activities.length + exportCount;
    const waiting = activities.filter((activity) => activity.state === 'paused').length;
-   const tone = error ? styles.alert : waiting ? styles.waiting : count ? styles.running : '';
+   const tone = error ? styles.alert : waiting ? styles.waiting : count || queued ? styles.running : '';
+   const pauseReplication = async (planId: string, paused: boolean) => {
+      setBusy(`plan:${planId}`);
+      setQueueNotice(undefined);
+      try {
+         setQueueNotice({ text: await setReplicationPaused(API_URL, planId, paused), failed: false });
+         setConfirmPause(undefined);
+      } catch (failure) {
+         setQueueNotice({
+            text: failure instanceof Error && failure.message ? failure.message : `Replication could not be ${paused ? 'paused' : 'resumed'}.`,
+            failed: true,
+         });
+      } finally {
+         setBusy(undefined);
+         void client.invalidateQueries({ queryKey: ['server-activity'] });
+         void client.invalidateQueries({ queryKey: ['plan', planId] });
+      }
+   };
+   /** Pause asks first while a copy runs, since that copy stops; Resume and a waiting plan do not. */
+   const pauseControls = (key: string, planId: string, copying: boolean) =>
+      confirmPause === key ? (
+         <div className={`${styles.actions} ${styles.confirm} ${styles.confirmPause}`}>
+            <span>Pause? The running copy stops and continues from its recorded data on Resume.</span>
+            <Button
+               text={busy === `plan:${planId}` ? 'Pausing…' : 'Pause'}
+               size="sm"
+               variant="secondary"
+               disabled={busy === `plan:${planId}`}
+               onClick={() => void pauseReplication(planId, true)}
+            />
+            <Button
+               text="Keep copying"
+               size="sm"
+               variant="tertiary"
+               disabled={busy === `plan:${planId}`}
+               onClick={() => setConfirmPause(undefined)}
+            />
+         </div>
+      ) : (
+         <div className={styles.actions}>
+            <Button
+               text={copying ? 'Pause replication…' : 'Pause replication'}
+               icon="pause"
+               size="sm"
+               variant="tertiary"
+               disabled={busy === `plan:${planId}`}
+               onClick={() => (copying ? setConfirmPause(key) : void pauseReplication(planId, true))}
+            />
+         </div>
+      );
+   const queueRow = (entry: ReplicationQueueItem) => {
+      const words = queueText(entry);
+      const pill = QUEUE_PILL[entry.state];
+      return (
+         <li key={entry.plan.id} className={`${styles.card} ${entry.state === 'paused' ? styles.waiting : ''}`}>
+            <span className={`${styles.kind} ${styles[pill.tone] || ''}`} aria-hidden="true">
+               <Icon type="mirrors" size={16} />
+            </span>
+            <div className={styles.body}>
+               <div className={styles.titleRow}>
+                  <strong>{entry.plan.name}</strong>
+                  <Pill tone={pill.tone} icon={pill.icon}>
+                     {words.pill}
+                  </Pill>
+               </div>
+               <span className={styles.meta}>{words.meta}</span>
+               <span className={styles.progress}>{words.progress}</span>
+               {entry.state === 'paused' ? (
+                  <div className={styles.actions}>
+                     <Button
+                        text={busy === `plan:${entry.plan.id}` ? 'Resuming…' : 'Resume replication'}
+                        icon="play"
+                        size="sm"
+                        variant="secondary"
+                        disabled={busy === `plan:${entry.plan.id}`}
+                        onClick={() => void pauseReplication(entry.plan.id, false)}
+                     />
+                  </div>
+               ) : (
+                  (entry.pending > 0 || entry.running > 0) && pauseControls(`queue:${entry.plan.id}`, entry.plan.id, entry.running > 0)
+               )}
+            </div>
+         </li>
+      );
+   };
    const act = async (activity: ServerActivity, action: 'stop' | 'run-now') => {
       setBusy(activity.id);
       setActionError('');
@@ -130,6 +272,7 @@ export default function ExportActivity() {
                {tone && <span className={styles.dot} aria-hidden="true" />}
                <Icon type="progress" size={15} />
                Activity{count ? ' · ' + count + ' running' : ''}
+               {queued ? ' · ' + queued + ' queued' : ''}
                {waiting ? ' · waiting for backup' : ''}
                {error ? ' · attention' : ''}
             </button>
@@ -141,9 +284,11 @@ export default function ExportActivity() {
                   setOpen(false);
                   setSelected(undefined);
                   setConfirmStop(undefined);
+                  setConfirmPause(undefined);
                   setActionError('');
+                  setQueueNotice(undefined);
                   setShowEarlier(false);
-                  setPages({ server: 1, current: 1, earlier: 1 });
+                  setPages({ server: 1, queue: 1, current: 1, earlier: 1 });
                }}
                width="640px"
                stableLayout
@@ -175,6 +320,9 @@ export default function ExportActivity() {
                         </span>
                         <span className={`${styles.stat} ${waiting ? styles.waiting : ''}`}>
                            <strong>{waiting}</strong> waiting for backup
+                        </span>
+                        <span className={`${styles.stat} ${queued ? styles.waiting : ''}`}>
+                           <strong>{queued}</strong> {queued === 1 ? 'plan' : 'plans'} queued for replication
                         </span>
                         <span className={`${styles.stat} ${exportCount ? styles.running : ''}`}>
                            <strong>{exportCount}</strong> {exportCount === 1 ? 'export' : 'exports'} in progress
@@ -272,11 +420,42 @@ export default function ExportActivity() {
                                              )}
                                           </div>
                                        ))}
+                                    {activity.kind === 'replication' &&
+                                       activity.plan &&
+                                       queue?.find((entry) => entry.plan.id === activity.plan?.id)?.state !== 'paused' &&
+                                       pauseControls(`card:${activity.id}`, activity.plan.id, true)}
                                  </div>
                               </li>
                            ))}
                         </ul>
                         <Pager label="Server work pages" view={serverView} onPage={turn('server')} />
+                     </section>
+
+                     <section className={styles.section} aria-labelledby="activity-replication">
+                        <h3 id="activity-replication" className={styles.heading}>
+                           <Icon type="mirrors" size={15} /> Replication queue
+                        </h3>
+                        <p className={styles.hint}>
+                           <Icon type="info" size={13} /> The server copies one replica at a time, in turns of up to 24 h. Pause a plan to let the
+                           others go first: its running copy stops without failing, and Resume continues from the data already in the replica. Backups
+                           are not affected.
+                        </p>
+                        {queue === null && <p role="alert">The replication queue could not be read. It is checked again shortly.</p>}
+                        {queueNotice && <p role={queueNotice.failed ? 'alert' : 'status'}>{queueNotice.text}</p>}
+                        {held && (
+                           <p role="alert">
+                              No replica copy runs: a copy of {held.plan.name} is uncertain. Ask an administrator to review it; the other plans wait
+                              until then.
+                           </p>
+                        )}
+                        {queue && !queue.length && (
+                           <div className={styles.empty}>
+                              <Icon type="check-circle" size={22} />
+                              <p>No replica copy is waiting.</p>
+                           </div>
+                        )}
+                        <ul className={styles.list}>{queueView.items.map(queueRow)}</ul>
+                        <Pager label="Replication queue pages" view={queueView} onPage={turn('queue')} />
                      </section>
 
                      <section className={styles.section} aria-labelledby="activity-exports">

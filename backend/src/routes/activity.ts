@@ -5,7 +5,7 @@ import type { ServerActivityService } from '../services/ServerActivityService';
 
 /** Long reads this server runs on repositories (docs/BACKUP_PRIORITY.md). */
 export function createActivityRouter(
-	service: Pick<ServerActivityService, 'list' | 'act'>,
+	service: Pick<ServerActivityService, 'list' | 'act' | 'replicationQueue'>,
 	router: Router = Router()
 ): Router {
 	const failure = (res: Response, error: unknown, fallback: string) =>
@@ -19,7 +19,13 @@ export function createActivityRouter(
 	});
 	router.get('/', async (_req: Request, res: Response) => {
 		try {
-			res.status(200).json({ success: true, result: { items: await service.list() } });
+			// The replication queue (docs/ACTIVITY_REPLICATION_QUEUE.md) is separate: when it cannot be
+			// read, the rest of the list still shows and `replication` is null.
+			const [items, replication] = await Promise.all([
+				service.list(),
+				service.replicationQueue().catch(() => null),
+			]);
+			res.status(200).json({ success: true, result: { items, replication } });
 		} catch (error) {
 			failure(res, error, 'Server activity is unavailable.');
 		}

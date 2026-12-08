@@ -243,6 +243,57 @@ describe('managed replication durable source, destination and execution fences',
 		store.pausePlan('plan-02');
 		expect(store.listRunnable().map(row => row.id)).toEqual(['job-01', 'job-a2', 'job-a3']);
 	});
+	it('summarizes the queue per plan for the Activity panel, with paused plans and without finished copies', () => {
+		expect(store.queueByPlan()).toEqual([]);
+		store.enqueue(input());
+		/** A queued job that only differs in its identity, plan, waiting time and destination storage. */
+		const queue = (id: string, planId: string, updatedAt: number, storageId = 'storage-02') =>
+			context.sqlite.exec(
+				`CREATE TEMP TABLE queued AS SELECT * FROM managed_replication_jobs WHERE id='job-01';
+				 UPDATE queued SET id='${id}', plan_id='${planId}', backup_id='backup-${id}', updated_at=${updatedAt},
+				 destination_storage_id='${storageId}';
+				 INSERT INTO managed_replication_jobs SELECT * FROM queued; DROP TABLE queued;`
+			);
+		context.sqlite.prepare("UPDATE managed_replication_jobs SET updated_at=10 WHERE id='job-01'").run();
+		queue('job-a2', 'plan-01', 20, 'storage-03');
+		queue('job-b1', 'plan-02', 5);
+		queue('job-c1', 'plan-03', 30);
+		// Finished copies are not in the queue.
+		queue('job-c0', 'plan-03', 1, 'storage-04');
+		queue('job-d0', 'plan-05', 1);
+		context.sqlite.exec(
+			"UPDATE managed_replication_jobs SET status='completed' WHERE id='job-c0'; UPDATE managed_replication_jobs SET status='failed' WHERE id='job-d0';"
+		);
+		const pausedAt = store.pausePlan('plan-04');
+		store.claim('job-01', 'a'.repeat(64));
+		const plan = (planId: string, patch = {}) => ({
+			planId,
+			pending: 1,
+			running: 0,
+			uncertain: 0,
+			waitingSince: null,
+			pausedAt: null,
+			destinationStorageIds: ['storage-02'],
+			...patch,
+		});
+		// The copying plan first, then the longest waiting, then a paused plan with nothing queued.
+		expect(store.queueByPlan()).toEqual([
+			plan('plan-01', { running: 1, waitingSince: 20, destinationStorageIds: ['storage-02', 'storage-03'] }),
+			plan('plan-02', { waitingSince: 5 }),
+			plan('plan-03', { waitingSince: 30 }),
+			plan('plan-04', { pending: 0, pausedAt, destinationStorageIds: [] }),
+		]);
+		expect(store.queueByPlan(2).map(row => row.planId)).toEqual(['plan-01', 'plan-02']);
+		// An interrupted copy is uncertain: it holds the slot and is reported as such.
+		store.markInterrupted();
+		store.pausePlan('plan-02');
+		expect(store.queueByPlan()).toEqual([
+			plan('plan-02', { waitingSince: 5, pausedAt: expect.any(Number) }),
+			plan('plan-01', { uncertain: 1, waitingSince: 20, destinationStorageIds: ['storage-02', 'storage-03'] }),
+			plan('plan-03', { waitingSince: 30 }),
+			plan('plan-04', { pending: 0, pausedAt, destinationStorageIds: [] }),
+		]);
+	});
 	it('drops the pause of a removed plan', () => {
 		store.pausePlan('plan-01');
 		context.sqlite.exec(

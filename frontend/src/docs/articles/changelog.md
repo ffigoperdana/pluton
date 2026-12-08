@@ -2,6 +2,10 @@
 
 Halaman ini merangkum fitur yang ada pada source saat panduan ditulis. Halaman ini bukan feed rilis live atau bukti bahwa source tersebut sudah terpasang di suatu server.
 
+## Antrean replikasi di panel Activity
+
+Panel **Activity** kini punya bagian **Replication queue**. Bagian ini menampilkan setiap plan yang salinan replikanya sedang berjalan, menunggu, uncertain, atau dijeda, lengkap dengan urutan antre (_Next in line_, _#2 in line_), jumlah salinan yang menunggu, lama menunggu, dan storage tujuan. Sebelumnya antrean hanya terlihat dengan membuka plan satu per satu. Replikasi plan kini juga dapat dijeda dan dilanjutkan langsung dari panel dengan **Pause replication** dan **Resume replication**, termasuk dari kartu replikasi yang sedang berjalan. Tombol **Activity** kini juga menghitung plan yang antre, misalnya _Activity · 1 running · 2 queued_. Bila ada salinan uncertain yang menahan semua replikasi, panel menyebut plan mana. Lihat [Backup didahulukan dan panel Activity](/docs/operations/backup-priority).
+
 ## Menjeda replikasi per plan
 
 Replikasi satu plan kini dapat dijeda dari menu **⋮** di halaman plan dengan **Pause Replication**, lalu dilanjutkan dengan **Resume Replication**. Salinan yang sedang berjalan berhenti tanpa menjadi Failed dan dilanjutkan dari data yang sudah tercatat di replika. Backup plan itu tetap berjalan. Selain itu, setelah giliran 24 jam sebuah salinan besar habis, plan lain yang menunggu kini didahulukan. Sebelumnya plan baru tetap menunggu sampai salinan pertama plan besar selesai, karena plan besar itu punya antrean job untuk setiap backup-nya. Lihat [menjeda replikasi satu plan](/docs/replication/status-retry).

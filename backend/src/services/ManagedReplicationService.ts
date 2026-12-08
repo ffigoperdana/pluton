@@ -11,6 +11,7 @@ import { RemoteManagedRepositoryStore } from '../stores/RemoteManagedRepositoryS
 import {
 	ManagedReplicationStore,
 	type ManagedReplicationJob,
+	type ManagedReplicationPlanQueue,
 } from '../stores/ManagedReplicationStore';
 import { configService } from './ConfigService';
 import { AppError } from '../utils/AppError';
@@ -528,6 +529,23 @@ export class ManagedReplicationService implements ManagedReplicationCompletionHo
 
 	pausedAt(planId: string): number | null {
 		return this.jobs.pausedAt(planId);
+	}
+
+	/**
+	 * The replication queue per plan for the Activity panel (docs/ACTIVITY_REPLICATION_QUEUE.md).
+	 * `position` is a waiting plan's place in line, in the order the next tick claims its jobs;
+	 * a plan copying now, a paused plan and a plan with nothing pending have none.
+	 */
+	async queue(): Promise<(ManagedReplicationPlanQueue & { position: number | null })[]> {
+		const plans = await this.jobs.queueByPlan();
+		const copying = new Set(plans.filter(plan => plan.running).map(plan => plan.planId));
+		const line = [...new Set((await this.runnable()).map(job => job.planId))].filter(
+			planId => !copying.has(planId)
+		);
+		return plans.map(plan => {
+			const place = line.indexOf(plan.planId);
+			return { ...plan, position: place < 0 ? null : place + 1 };
+		});
 	}
 
 	async retryFailed(backupId: string, replicationId?: string): Promise<void> {

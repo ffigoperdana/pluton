@@ -42,7 +42,9 @@ pending (trigger `managed_replication_plan_binding`), and a running copy could o
 - While paused with copies waiting, `assertPlanIdle` (plan edit, plan removal, removing a
   replication storage) says to resume replication instead of the generic busy message.
 - UI: the plan's **⋮** menu shows **Pause Replication** or **Resume Replication**, and the title
-  shows a **Replication paused** label while paused. Backups are not affected.
+  shows a **Replication paused** label while paused. Backups are not affected. The Activity panel
+  also lists the queue per plan with Pause and Resume
+  ([ACTIVITY_REPLICATION_QUEUE.md](ACTIVITY_REPLICATION_QUEUE.md)).
 
 ### Turns shared between plans
 

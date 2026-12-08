@@ -5,7 +5,10 @@ import Cookies from 'cookies';
 import { createActivityRouter } from '../../src/routes/activity';
 import { AppError, NotFoundError } from '../../src/utils/AppError';
 import { BackupPriorityError } from '../../src/services/BackupPriorityGuard';
-import type { ServerActivity } from '../../src/services/ServerActivityService';
+import type {
+	ReplicationQueueItem,
+	ServerActivity,
+} from '../../src/services/ServerActivityService';
 
 jest.mock('jsonwebtoken');
 jest.mock('cookies');
@@ -30,10 +33,21 @@ const ITEM: ServerActivity = {
 	canStop: true,
 	canRunNow: true,
 };
+const QUEUED: ReplicationQueueItem = {
+	plan: { id: 'plan-02', name: 'Example files' },
+	state: 'waiting',
+	pending: 3,
+	running: 0,
+	uncertain: 0,
+	position: 1,
+	waitingMs: 60_000,
+	pausedMs: null,
+	destinations: ['Replica SFTP'],
+};
 
 describe('Activity Routes', () => {
 	let app: Express;
-	let service: { list: jest.Mock; act: jest.Mock };
+	let service: { list: jest.Mock; act: jest.Mock; replicationQueue: jest.Mock };
 
 	const setupAuthMock = (authenticated: boolean) => {
 		if (authenticated) {
@@ -61,6 +75,7 @@ describe('Activity Routes', () => {
 		service = {
 			list: jest.fn().mockResolvedValue([ITEM]),
 			act: jest.fn().mockResolvedValue({ done: true }),
+			replicationQueue: jest.fn().mockResolvedValue([QUEUED]),
 		};
 		app = express();
 		app.use(express.json());
@@ -78,6 +93,7 @@ describe('Activity Routes', () => {
 			const result = await request(app)[method](url);
 			expect(result.status).toBe(401);
 			expect(service.list).not.toHaveBeenCalled();
+			expect(service.replicationQueue).not.toHaveBeenCalled();
 			expect(service.act).not.toHaveBeenCalled();
 		});
 
@@ -96,15 +112,29 @@ describe('Activity Routes', () => {
 			const result = await request(app).get('/api/activity');
 			expect(result.status).toBe(200);
 			expect(result.headers['cache-control']).toBe('private, no-store');
-			expect(result.body).toEqual({ success: true, result: { items: [ITEM] } });
+			expect(result.body).toEqual({
+				success: true,
+				result: { items: [ITEM], replication: [QUEUED] },
+			});
 			expect(service.list).toHaveBeenCalledTimes(1);
 		});
 
 		it('lists an empty activity', async () => {
 			service.list.mockResolvedValue([]);
+			service.replicationQueue.mockResolvedValue([]);
 			const result = await request(app).get('/api/activity');
 			expect(result.status).toBe(200);
-			expect(result.body).toEqual({ success: true, result: { items: [] } });
+			expect(result.body).toEqual({ success: true, result: { items: [], replication: [] } });
+		});
+
+		it('still lists the activity when the replication queue cannot be read, without the reason', async () => {
+			service.replicationQueue.mockRejectedValue(
+				new Error('SQLITE_BUSY /var/lib/pluton/db.sqlite')
+			);
+			const result = await request(app).get('/api/activity');
+			expect(result.status).toBe(200);
+			expect(result.body).toEqual({ success: true, result: { items: [ITEM], replication: null } });
+			expect(JSON.stringify(result.body)).not.toContain('SQLITE_BUSY');
 		});
 
 		it('passes on the status of an application error', async () => {
