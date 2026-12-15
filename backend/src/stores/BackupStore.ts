@@ -60,6 +60,17 @@ export class BackupStore {
 
 		return backup || null;
 	}
+
+	/** The plan's newest backup in history order (the Date column), in progress or not. */
+	async latestPlanBackup(planId: string): Promise<Backup | null> {
+		const rows = await this.db
+			.select()
+			.from(backups)
+			.where(eq(backups.planId, planId))
+			.orderBy(desc(backupHistoryDate), desc(backups.id))
+			.limit(1);
+		return rows[0] || null;
+	}
 	/** Bounded history lookup; never hydrate an entire plan history for comparison. */
 	async comparisonCandidates(current: Backup) {
 		const at = Math.floor((current.ended || current.started || current.createdAt).getTime() / 1000);

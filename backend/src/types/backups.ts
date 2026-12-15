@@ -53,6 +53,8 @@ export interface BackupProgressStats {
 	databaseOrdinal?: number;
 	databaseCount?: number;
 	lifecycleStage?: string;
+	/** Consecutive scheduled runs refused before dispatch, coalesced into one failed row. */
+	missedScheduledRuns?: number;
 	bytesProcessed: number;
 	filesProcessed: number;
 	total_files_processed: number;

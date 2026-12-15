@@ -16,6 +16,7 @@ jest.mock('../../src/services/events/BackupEventService', () => ({
 		onBackupCancelled: jest.fn(),
 		onBackupFailure: jest.fn(),
 		onBackupComplete: jest.fn(),
+		onFailureRecorded: jest.fn(),
 	})),
 }));
 
@@ -1894,6 +1895,183 @@ describe('RemoteBackupService', () => {
 				expect(repositories.markInitialized).not.toHaveBeenCalled();
 				expect(replication.enqueueBackup).not.toHaveBeenCalled();
 			});
+		});
+	});
+
+	describe('scheduled runs the server cannot dispatch (docs/SCHEDULED_AGENT_OFFLINE.md)', () => {
+		const offlineAgent = () => ({ ...capableAgent, lastSeen: new Date(Date.now() - 91_000) });
+		const tick = () => (service as any).queueScheduledBackup(plan.id) as Promise<void>;
+		const created = () => backupStore.create.mock.calls.map((call: any[]) => call[0]);
+		let warn: jest.SpyInstance;
+
+		beforeEach(() => {
+			jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+			warn = jest.spyOn(serverLogger, 'warn').mockImplementation(() => undefined as any);
+			backupStore.create = jest.fn(async (row: any) => ({ ...row, started: new Date() }));
+			backupStore.update = jest.fn().mockResolvedValue({});
+			backupStore.latestPlanBackup = jest.fn().mockResolvedValue(null);
+		});
+		afterEach(() => {
+			jest.clearAllTimers();
+			jest.useRealTimers();
+			warn.mockRestore();
+		});
+
+		it('waits one offline timeout, then records a failed run that names the offline Agent', async () => {
+			agentStore.getAgentByDeviceId.mockResolvedValue(offlineAgent());
+			await tick();
+			expect(backupStore.create).not.toHaveBeenCalled();
+			expect(warn).toHaveBeenCalledWith(
+				expect.objectContaining({ schedulerEvent: 'remote_backup_waiting_for_agent', planId: plan.id }),
+				expect.any(String)
+			);
+			await jest.advanceTimersByTimeAsync(89_000);
+			expect(backupStore.create).not.toHaveBeenCalled();
+			agentStore.getAgentByDeviceId.mockResolvedValue(offlineAgent());
+			await jest.advanceTimersByTimeAsync(1_000);
+			expect(created()).toEqual([
+				expect.objectContaining({
+					planId: plan.id,
+					storageId: plan.storageId,
+					storagePath: plan.storagePath,
+					sourceId: plan.sourceId,
+					status: 'failed',
+					success: false,
+					inProgress: false,
+					title: 'Scheduled backup not started',
+					description: 'The scheduled run did not start.',
+					errorMsg: expect.stringMatching(/^The Agent was offline at the scheduled time.*\(scheduled-dispatch\/agent-offline\)\.$/),
+					progressStats: expect.objectContaining({
+						sourceFailure: { failureStage: 'scheduled-dispatch', failureCode: 'agent-offline' },
+						missedScheduledRuns: 1,
+					}),
+				}),
+			]);
+			expect(repositories.createBackupAndCommand).not.toHaveBeenCalled();
+			const row = created()[0];
+			expect((service as any).eventService.onFailureRecorded).toHaveBeenCalledWith(
+				expect.objectContaining({ planId: plan.id, backupId: row.id, error: row.errorMsg })
+			);
+			expect(warn).toHaveBeenLastCalledWith(
+				expect.objectContaining({ schedulerEvent: 'remote_backup_not_queued', failedBackupId: row.id }),
+				expect.any(String)
+			);
+		});
+
+		it('queues the run normally when the Agent comes back within the offline timeout', async () => {
+			agentStore.getAgentByDeviceId.mockResolvedValue(offlineAgent());
+			await tick();
+			agentStore.getAgentByDeviceId.mockResolvedValue({ ...capableAgent, lastSeen: new Date() });
+			await jest.advanceTimersByTimeAsync(90_000);
+			expect(repositories.createBackupAndCommand).toHaveBeenCalledTimes(1);
+			expect(backupStore.create).not.toHaveBeenCalled();
+		});
+
+		it('keeps one pending retry per plan when ticks repeat while the Agent is offline', async () => {
+			agentStore.getAgentByDeviceId.mockResolvedValue(offlineAgent());
+			await tick();
+			await tick();
+			expect(jest.getTimerCount()).toBe(1);
+			await jest.advanceTimersByTimeAsync(90_000);
+			expect(backupStore.create).toHaveBeenCalledTimes(1);
+			expect(jest.getTimerCount()).toBe(0);
+		});
+
+		it('records a revoked or missing Agent at once, without waiting', async () => {
+			agentStore.getAgentByDeviceId.mockResolvedValue({ ...capableAgent, revokedAt: new Date() });
+			await tick();
+			expect(jest.getTimerCount()).toBe(0);
+			expect(created()[0]).toMatchObject({
+				status: 'failed',
+				errorMsg: expect.stringMatching(/\(scheduled-dispatch\/agent-unavailable\)\.$/),
+				progressStats: expect.objectContaining({
+					sourceFailure: { failureStage: 'scheduled-dispatch', failureCode: 'agent-unavailable' },
+				}),
+			});
+			agentStore.getAgentByDeviceId.mockResolvedValue(null);
+			await tick();
+			expect(created()[1].progressStats.sourceFailure.failureCode).toBe('agent-unavailable');
+		});
+
+		it('records any other refusal with the server reason', async () => {
+			agentStore.getAgentByDeviceId.mockResolvedValue({
+				...capableAgent,
+				capabilities: { filesystemRootsConfigured: true, commandTypes: ['PING'] },
+			});
+			await tick();
+			expect(created()[0].errorMsg).toBe(
+				'The server refused to start this scheduled backup because the plan or its Agent is not ready. Reason: Remote agent does not yet support filesystem backup. (scheduled-dispatch/scheduled-run-refused).'
+			);
+		});
+
+		it('adds a repeated refusal to the newest row instead of a new row and notification', async () => {
+			agentStore.getAgentByDeviceId.mockResolvedValue({ ...capableAgent, revokedAt: new Date() });
+			await tick();
+			const first = created()[0];
+			backupStore.latestPlanBackup.mockResolvedValue({ ...first, started: new Date() });
+			await tick();
+			expect(backupStore.create).toHaveBeenCalledTimes(1);
+			expect(backupStore.update).toHaveBeenCalledWith(first.id, {
+				ended: expect.any(Date),
+				description: '2 consecutive scheduled runs did not start; the Date column shows the latest.',
+				progressStats: expect.objectContaining({ missedScheduledRuns: 2 }),
+			});
+			expect((service as any).eventService.onFailureRecorded).toHaveBeenCalledTimes(1);
+
+			// A different reason, or any other newest run, starts a new row.
+			agentStore.getAgentByDeviceId.mockResolvedValue(null);
+			backupStore.latestPlanBackup.mockResolvedValue({ ...first, errorMsg: 'Restic backup failed.' });
+			await tick();
+			backupStore.latestPlanBackup.mockResolvedValue({ ...first, status: 'completed', success: true });
+			await tick();
+			expect(backupStore.create).toHaveBeenCalledTimes(3);
+		});
+
+		it('never fails a paused plan, a plan with a run in progress or a deleted plan', async () => {
+			planStore.getById.mockResolvedValue({ ...plan, isActive: false });
+			agentStore.getAgentByDeviceId.mockResolvedValue({ ...capableAgent, revokedAt: new Date() });
+			await tick();
+			expect(agentStore.getAgentByDeviceId).not.toHaveBeenCalled();
+
+			planStore.getById.mockResolvedValue(plan);
+			planStore.hasActiveBackups.mockResolvedValue(true);
+			agentStore.getAgentByDeviceId.mockResolvedValue({ ...capableAgent, lastSeen: new Date() });
+			await tick();
+			agentStore.getAgentByDeviceId.mockResolvedValue({ ...capableAgent, revokedAt: new Date() });
+			await tick();
+
+			planStore.hasActiveBackups.mockResolvedValue(false);
+			planStore.getById.mockResolvedValue(null);
+			await tick();
+
+			// Paused while waiting for its offline Agent: the retry skips it too.
+			planStore.getById.mockResolvedValue(plan);
+			agentStore.getAgentByDeviceId.mockResolvedValue(offlineAgent());
+			await tick();
+			planStore.getById.mockResolvedValue({ ...plan, isActive: false });
+			await jest.advanceTimersByTimeAsync(90_000);
+
+			expect(backupStore.create).not.toHaveBeenCalled();
+			expect(backupStore.update).not.toHaveBeenCalled();
+			expect(repositories.createBackupAndCommand).not.toHaveBeenCalled();
+		});
+
+		it('logs, and never throws into the scheduler, when the failed run cannot be written', async () => {
+			agentStore.getAgentByDeviceId.mockResolvedValue({ ...capableAgent, revokedAt: new Date() });
+			backupStore.create.mockRejectedValue(new Error('database is locked'));
+			await expect(tick()).resolves.toBeUndefined();
+			expect(warn).toHaveBeenCalledWith(
+				expect.objectContaining({ schedulerEvent: 'remote_backup_not_queued', failedRunNotRecorded: true }),
+				expect.any(String)
+			);
+			expect((service as any).eventService.onFailureRecorded).not.toHaveBeenCalled();
+		});
+
+		it('leaves Backup Now unchanged: an offline Agent is refused and nothing is recorded', async () => {
+			agentStore.getAgentByDeviceId.mockResolvedValue(offlineAgent());
+			await expect(service.queuePlanBackup(plan.id)).rejects.toThrow('Remote agent is not available');
+			expect(jest.getTimerCount()).toBe(0);
+			expect(backupStore.create).not.toHaveBeenCalled();
 		});
 	});
 

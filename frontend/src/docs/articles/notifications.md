@@ -23,7 +23,7 @@ Contoh: channel `Peringatan app-01` memilih semua kegagalan, tetapi plan hanya m
 Selain hasil backup dan recovery, tersedia tiga event operasional:
 
 - **Replica copy failed or needs review** (`replication.failed`): salinan sebuah backup ke replika gagal, atau berhenti dalam status *uncertain*. Status *uncertain* menahan antrean replikasi sampai ditinjau di detail mirror backup. Satu pesan per salinan dan hasil; retry yang gagal lagi tidak dikirim ulang.
-- **Agent offline for 10 minutes** (`agent.offline`): Agent tidak mengirim heartbeat dan tidak sedang menjalankan perintah selama lebih dari 10 menit setelah batas offline. Backup terjadwalnya hanya menunggu di antrean dan tidak pernah tercatat gagal, jadi event ini satu-satunya peringatan.
+- **Agent offline for 10 minutes** (`agent.offline`): Agent tidak mengirim heartbeat dan tidak sedang menjalankan perintah selama lebih dari 10 menit setelah batas offline. Backup terjadwal yang jatuh tempo selama Agent offline tercatat **Failed** di riwayat plan (`scheduled-dispatch/agent-offline`) dan mengirim `backup.failed` satu kali per gangguan; event ini memberi tahu kondisi Agent-nya sendiri.
 - **Agent back online** (`agent.online`): Agent yang tadi dilaporkan offline sudah kembali.
 
 Event Agent dikirim satu kali per channel ke channel yang dipilih oleh plan mana pun milik Agent itu. Restart singkat, upgrade Agent, dan downtime server GoRecover sendiri tidak memicu peringatan. Channel dan kebijakan plan yang sudah ada tidak otomatis memilih event baru ini; centang di channel dan di setiap plan.

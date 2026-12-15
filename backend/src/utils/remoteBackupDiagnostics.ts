@@ -79,8 +79,16 @@ const messages: Record<string, string> = {
 		'The database dump failed. A partial temporary SQL file is not a successful backup.',
 	'database-dump-output-limit': 'The database dump exceeded its configured output limit.',
 	'cancelled': 'The remote backup was cancelled.',
+	// Server-side refusals of a scheduled run (stage scheduled-dispatch); no Agent reports these.
+	'agent-offline':
+		'The Agent was offline at the scheduled time and did not come back within the offline timeout, so this scheduled backup did not run. Check the host, its network and the pluton-agent service; the next scheduled run tries again.',
+	'agent-unavailable':
+		'No active Agent is enrolled for this source (missing or revoked), so this scheduled backup did not run.',
+	'scheduled-run-refused':
+		'The server refused to start this scheduled backup because the plan or its Agent is not ready.',
 };
 const stages = new Set([
+	'scheduled-dispatch',
 	'post-dump-status-check',
 	'command-status-check',
 	'payload-validation',
@@ -102,6 +110,22 @@ const stages = new Set([
 	'snapshot-confirmation',
 	'post-backup',
 ]);
+export type ScheduledDispatchCode = 'agent-offline' | 'agent-unavailable' | 'scheduled-run-refused';
+
+/**
+ * History text of a scheduled run the server refused before it reached the Agent.
+ * `reason` must be server-written AppError text; it is flattened and bounded here.
+ */
+export function scheduledDispatchFailure(code: ScheduledDispatchCode, reason?: string): string {
+	const flat = (reason || '')
+		.replace(/[\p{Cc}\p{Cf}]/gu, ' ')
+		.replace(/\s+/g, ' ')
+		.trim()
+		.slice(0, 300)
+		.replace(/\.$/, '');
+	return `${messages[code]}${flat ? ` Reason: ${flat}.` : ''} (scheduled-dispatch/${code}).`;
+}
+
 export function remoteBackupFailure(input: {
 	failureStage?: string;
 	failureCode?: string;

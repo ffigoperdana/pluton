@@ -492,6 +492,37 @@ export class BackupEventService {
 	 * @param error - The error that caused the failure.
 
 	 */
+	/**
+	 * A failed row the server wrote itself (a refused scheduled run, docs/SCHEDULED_AGENT_OFFLINE.md):
+	 * the plan's legacy notification and log line, as onBackupFailure sends them. Durable
+	 * Webhook/SMTP delivery comes from the backups insert trigger.
+	 */
+	async onFailureRecorded(data: {
+		planId: string;
+		backupId: string;
+		error: string;
+		started: Date;
+	}): Promise<void> {
+		const { planId, backupId, error } = data;
+		try {
+			const plan = await this.planStore.getById(planId);
+			if (plan && plan.settings.notification) {
+				await this.backupNotification.send(plan, 'failure', {
+					id: backupId,
+					startTime: data.started,
+					error,
+				});
+			}
+			planLogger('backup', planId, backupId).info(`Backup Failed for Plan. Reason: ${error}`);
+		} catch (err: any) {
+			planLogger('backup', planId, backupId).error(
+				`Error processing recorded backup failure. Reason : ${
+					err?.message?.toString() || 'Unknown Error'
+				}`
+			);
+		}
+	}
+
 	async afterPermanentFailure(planId: string, backupId: string, error: string): Promise<void> {
 		if (this.localAgent) {
 			this.localAgent.emit(`backup_failed_processed_${backupId}`, {

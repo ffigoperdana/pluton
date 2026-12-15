@@ -148,7 +148,7 @@ function describe(payload: NotificationPayload, context: MessageContext): Sectio
 		return {
 			headline: offline ? `Agent ${agent.name} is offline` : `Agent ${agent.name} is back online`,
 			summary: offline
-				? `${BRAND_NAME} has not received a heartbeat from this Agent since ${when(agent.last_seen) || 'it was enrolled'}. Scheduled backups of this Agent wait in the queue while it is offline; they are not reported as failed. Check the host, its network and the pluton-agent service.`
+				? `${BRAND_NAME} has not received a heartbeat from this Agent since ${when(agent.last_seen) || 'it was enrolled'}. A scheduled backup of this Agent that comes due while it is offline is recorded as failed in its plan history (agent-offline) and runs again at its next scheduled time. Check the host, its network and the pluton-agent service.`
 				: 'The Agent is reachable again. Queued backups continue; check that the next scheduled runs complete.',
 			steps: offline
 				? [

@@ -420,6 +420,38 @@ describe('BackupEventService', () => {
 		});
 	});
 
+	describe('onFailureRecorded', () => {
+		const planId = 'plan-123';
+		const backupId = 'backup-refused';
+		const error = 'Refused (scheduled-dispatch/agent-offline).';
+		const started = new Date('2026-01-01T02:00:00Z');
+
+		it('sends the plan notification of a failed row the server wrote, without touching the row', async () => {
+			const plan = {
+				id: planId,
+				settings: { notification: { email: { enabled: true, case: 'failure' } } },
+			} as any;
+			mockPlanStore.getById.mockResolvedValue(plan);
+			await backupEventService.onFailureRecorded({ planId, backupId, error, started });
+			expect(mockBackupNotification.send).toHaveBeenCalledWith(plan, 'failure', {
+				id: backupId,
+				startTime: started,
+				error,
+			});
+			expect(mockBackupStore.update).not.toHaveBeenCalled();
+		});
+
+		it('sends nothing for a plan without notification settings and never throws', async () => {
+			mockPlanStore.getById.mockResolvedValue({ id: planId, settings: {} } as any);
+			await backupEventService.onFailureRecorded({ planId, backupId, error, started });
+			expect(mockBackupNotification.send).not.toHaveBeenCalled();
+			mockPlanStore.getById.mockRejectedValue(new Error('database is locked'));
+			await expect(
+				backupEventService.onFailureRecorded({ planId, backupId, error, started })
+			).resolves.toBeUndefined();
+		});
+	});
+
 	describe('cancelled backups', () => {
 		const planId = 'plan-123';
 		const backupId = 'backup-abc';

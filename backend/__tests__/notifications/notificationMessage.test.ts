@@ -97,7 +97,7 @@ describe('notification email message', () => {
 			},
 		});
 		expect(agent.subject).toBe(`[${BRAND_NAME}] Agent Offline — app-01`);
-		expect(agent.text).toContain('wait in the queue');
+		expect(agent.text).toContain('recorded as failed in its plan history (agent-offline)');
 		expect(agent.text).toContain('systemctl status pluton-agent.service');
 		expect(agent.html).toContain('<code');
 
