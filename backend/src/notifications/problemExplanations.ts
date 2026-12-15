@@ -347,6 +347,36 @@ const backupAndRecovery: Record<string, ProblemExplanation> = {
 	'database-output-empty': databaseDumpBroken,
 	'database-dump-output-limit': databaseTooLarge,
 	'database-output-limit': databaseTooLarge,
+	// Scheduled runs the server could not hand to the Agent (docs/SCHEDULED_AGENT_OFFLINE.md).
+	'agent-offline': explain(
+		'The Agent was offline at the scheduled time',
+		'The Agent sent no heartbeat at the scheduled time and did not come back within the offline timeout, so this scheduled backup did not start. Missed runs of the same outage are counted in this one failed entry.',
+		[
+			'Check that the Agent host is powered on and connected to the network.',
+			checkAgent,
+			'Check that the host can reach the server over HTTPS (proxy, firewall, DNS).',
+			'When the Agent is online again, run Backup Now or wait for the next scheduled run.',
+		],
+		'agent'
+	),
+	'agent-unavailable': explain(
+		'No active Agent for this source',
+		'The Agent of this source was revoked, or no Agent is enrolled for it, so this scheduled backup did not start.',
+		[
+			'Open Sources and check the Agent of this machine.',
+			'Enroll the Agent again, or move the plan to a source with an active Agent.',
+		],
+		'agent'
+	),
+	'scheduled-run-refused': explain(
+		'The scheduled backup was refused before it started',
+		'The server refused to start this scheduled run because the plan or its Agent is not ready. The reason is shown in the backup details of the plan.',
+		[
+			'Open the failed entry in the plan history and read the reason.',
+			'Fix the plan settings or update the Agent, then run Backup Now.',
+		],
+		'agent'
+	),
 	'invalid-payload': explain(
 		'The Agent rejected the backup command',
 		'The settings sent to the Agent did not pass its checks. This can happen after an upgrade when the Agent and server versions do not match.',

@@ -156,7 +156,7 @@ describe('operational notifications', () => {
 			const offline = fixture.store.payload(deliveries[0].eventId);
 			expect(offline.agent).toEqual(expect.objectContaining({ id: 'agent-01', name: 'app-01' }));
 			expect(notificationText(offline).subject).toBe(`[${BRAND_NAME}] Agent Offline — app-01`);
-			expect(notificationText(offline).text).toContain('wait in the queue');
+			expect(notificationText(offline).text).toContain('recorded as failed in its plan history');
 			fixture.advance(MINUTE);
 			heartbeat();
 			expect(reconcileAgents()).toBe(1);

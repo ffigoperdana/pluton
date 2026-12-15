@@ -76,8 +76,10 @@ The result is a calendar preview, not scheduler/queue health or a run guarantee.
    `RemoteManagedRepositoryStore.createBackupAndCommand` checks for an active
    backup and atomically persists the backup plus durable non-secret command
    reference. Agent 0.7.0 protocol, signatures, leases, acknowledgments and
-   credential materialization are unchanged. Offline refusal emits only a closed
-   event/status, not provider output or secrets; a later future tick may retry.
+   credential materialization are unchanged. A refusal is recorded as a failed
+   history row with a closed `scheduled-dispatch/<code>` diagnostic, not provider
+   output or secrets; an offline Agent first gets one offline timeout to return
+   ([SCHEDULED_AGENT_OFFLINE.md](SCHEDULED_AGENT_OFFLINE.md)).
 7. Interrupted in-memory local work is handled by existing `StartupRecovery`;
    there is no durable replay of the local queue. Existing durable Agent command
    recovery remains authoritative for already-enqueued remote work, not a reason

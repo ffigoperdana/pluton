@@ -9,8 +9,9 @@ Before this change, durable notifications reported only terminal backup and reco
 Two operational problems stayed silent:
 
 - a replica copy that failed, or stopped uncertainly and now holds the replication queue;
-- an Agent that went offline. Its scheduled backups wait in the queue and are never marked failed,
-  so no `backup.failed` message is ever sent.
+- an Agent that went offline. Its scheduled backups were refused and only logged, never marked failed
+  (since changed: they are now failed history rows, see [SCHEDULED_AGENT_OFFLINE.md](SCHEDULED_AGENT_OFFLINE.md)),
+  so no `backup.failed` message was sent.
 
 ## 2. Events
 

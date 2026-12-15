@@ -20,6 +20,9 @@ const time = (value: unknown) =>
 		? new Date(value * 1000).toISOString()
 		: undefined;
 const safeCodes = new Set([
+	'agent-offline',
+	'agent-unavailable',
+	'scheduled-run-refused',
 	'cancelled',
 	'interrupted',
 	'import-disabled',

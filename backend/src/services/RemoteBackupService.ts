@@ -1,5 +1,9 @@
 import crypto from 'crypto';
-import { remoteBackupFailure } from '../utils/remoteBackupDiagnostics';
+import {
+	remoteBackupFailure,
+	scheduledDispatchFailure,
+	type ScheduledDispatchCode,
+} from '../utils/remoteBackupDiagnostics';
 import {
 	supportsSourceDiagnostics,
 	supportsVanishedSourceEntries,
@@ -203,6 +207,22 @@ function isSafeSnapshotId(value: unknown): value is string {
 	return typeof value === 'string' && /^[A-Fa-f0-9]{8,128}$/.test(value);
 }
 
+/** The plan's Agent cannot take a command now (docs/SCHEDULED_AGENT_OFFLINE.md). */
+export class AgentUnavailableError extends AppError {
+	constructor(readonly code: 'agent-offline' | 'agent-unavailable') {
+		super(409, 'Remote agent is not available.');
+		Object.setPrototypeOf(this, AgentUnavailableError.prototype);
+	}
+}
+
+/** The plan already has a backup in progress: a scheduled tick is skipped, never failed. */
+export class PlanBackupActiveError extends AppError {
+	constructor() {
+		super(409, 'A backup is already in progress for this plan.');
+		Object.setPrototypeOf(this, PlanBackupActiveError.prototype);
+	}
+}
+
 /** Stage 3 backup failover (docs/BACKUP_FAILOVER.md), seen from the backup command path. */
 export interface BackupFailoverHook {
 	/** The verified replica a queued failover backup writes to; undefined for a primary backup. */
@@ -225,6 +245,8 @@ export class RemoteBackupService {
 	private failoverService?: BackupFailoverHook;
 	private sourceAccessService?: AgentSourceAccessService;
 	private preparedIndexHook?: PreparedIndexHook;
+	/** Scheduled runs waiting one offline timeout for their Agent, by plan id. */
+	private readonly scheduledRetries = new Map<string, ReturnType<typeof setTimeout>>();
 
 	constructor(
 		private readonly repositories: RemoteManagedRepositoryStore,
@@ -334,6 +356,7 @@ export class RemoteBackupService {
 			await this.eventService.onBackupCancelled({ planId: plan.id, backupId: backup.id });
 		}
 		await this.cronManager.removeSchedulesByType(plan.id, 'remote-backup');
+		this.cancelScheduledRetries(plan.id);
 		// PlanStore atomically escrows ciphertext and removes live repository/plan metadata.
 		// Do not erase the only password before that transaction can commit.
 		// This phase intentionally never deletes a remote Restic repository.
@@ -341,7 +364,20 @@ export class RemoteBackupService {
 	}
 
 	async pausePlan(planId: string): Promise<boolean> {
+		this.cancelScheduledRetries(planId);
 		return this.cronManager.pauseSchedule(planId, 'remote-backup');
+	}
+
+	/**
+	 * Drops pending offline-Agent waits of one plan, or of every plan (shutdown and tests):
+	 * a pending wait must never fire after its plan was paused or removed.
+	 */
+	cancelScheduledRetries(planId?: string): void {
+		for (const [id, timer] of this.scheduledRetries) {
+			if (planId !== undefined && id !== planId) continue;
+			clearTimeout(timer);
+			this.scheduledRetries.delete(id);
+		}
 	}
 
 	async resumePlan(planId: string): Promise<boolean> {
@@ -366,12 +402,11 @@ export class RemoteBackupService {
 	): Promise<string> {
 		const plan = await this.planStore.getById(planId);
 		if (!plan) throw new NotFoundError('Plan not found.');
+		// Before validation: a paused plan's tick is not a refused run (docs/SCHEDULED_AGENT_OFFLINE.md).
+		if (options.scheduled && !plan.isActive) return 'Remote backup plan is paused.';
 		// A busy Agent (live lease) gets the run queued behind its current command, like getCapableAgent.
 		await this.assertSupportedPlan(plan, undefined, false, { queueBehindLiveLease: true });
-		if (options.scheduled && !plan.isActive) return 'Remote backup plan is paused.';
-		if (await this.planStore.hasActiveBackups(planId)) {
-			throw new AppError(409, 'A backup is already in progress for this plan.');
-		}
+		if (await this.planStore.hasActiveBackups(planId)) throw new PlanBackupActiveError();
 		const repository = await this.repositories.getByPlanId(planId);
 		if (!repository) throw new NotFoundError('Managed remote repository was not found.');
 		const agent = await this.getCapableAgent(plan.sourceId);
@@ -1050,17 +1085,129 @@ export class RemoteBackupService {
 		}
 	}
 
-	private async queueScheduledBackup(planId: string): Promise<void> {
+	/**
+	 * A scheduled run the server cannot dispatch is a failed run in the plan history
+	 * (docs/SCHEDULED_AGENT_OFFLINE.md). An offline Agent gets one offline timeout to
+	 * come back first, so a server or Agent restart at the scheduled minute is not a
+	 * failure. A paused plan or a run already in progress is skipped, not failed.
+	 */
+	private async queueScheduledBackup(planId: string, retried = false): Promise<void> {
 		try {
 			await this.queuePlanBackup(planId, { scheduled: true });
 		} catch (error) {
-			serverLogger.warn({
-				schedulerEvent: 'remote_backup_not_queued', planId,
-				status: error instanceof AppError ? error.statusCode : 500,
-				// Server-written AppError text only (for example "already in progress").
-				...(error instanceof AppError ? { reason: error.message } : {}),
-			}, 'Scheduled remote backup was not queued; inspect Agent status and plan history.');
+			const waitForAgent =
+				!retried && error instanceof AgentUnavailableError && error.code === 'agent-offline';
+			if (waitForAgent && !this.scheduledRetries.has(planId)) {
+				const timer = setTimeout(() => {
+					this.scheduledRetries.delete(planId);
+					void this.queueScheduledBackup(planId, true);
+				}, this.scheduledOfflineRetryMs());
+				timer.unref?.();
+				this.scheduledRetries.set(planId, timer);
+			}
+			const recordedBackupId = waitForAgent
+				? undefined
+				: await this.recordRefusedSchedule(planId, error).catch(() => null);
+			serverLogger.warn(
+				{
+					schedulerEvent: waitForAgent
+						? 'remote_backup_waiting_for_agent'
+						: 'remote_backup_not_queued',
+					planId,
+					status: error instanceof AppError ? error.statusCode : 500,
+					// Server-written AppError text only (for example "already in progress").
+					...(error instanceof AppError ? { reason: error.message } : {}),
+					...(recordedBackupId ? { failedBackupId: recordedBackupId } : {}),
+					...(recordedBackupId === null ? { failedRunNotRecorded: true } : {}),
+				},
+				waitForAgent
+					? 'Agent is offline at the scheduled time; retrying once after the offline timeout.'
+					: 'Scheduled remote backup was not queued; inspect Agent status and plan history.'
+			);
 		}
+	}
+
+	private scheduledOfflineRetryMs(): number {
+		return (configService.config.AGENT_OFFLINE_TIMEOUT_SECONDS || 90) * 1_000;
+	}
+
+	/**
+	 * Writes the refused scheduled run as a failed backup. Consecutive refusals with the
+	 * same reason update the newest row (count and Date) instead of adding one row and one
+	 * notification per missed slot. Returns the row id, or undefined when nothing failed.
+	 */
+	private async recordRefusedSchedule(planId: string, error: unknown): Promise<string | undefined> {
+		if (error instanceof PlanBackupActiveError) return undefined;
+		const plan = await this.planStore.getById(planId);
+		if (!plan || !plan.isActive || !RemoteBackupService.isRemoteFilesystemPlan(plan))
+			return undefined;
+		// A run that started meanwhile, or won the createBackupAndCommand race, is not a refusal.
+		if (await this.planStore.hasActiveBackups(planId)) return undefined;
+		const code: ScheduledDispatchCode =
+			error instanceof AgentUnavailableError ? error.code : 'scheduled-run-refused';
+		const errorMsg = scheduledDispatchFailure(
+			code,
+			code === 'scheduled-run-refused' && error instanceof AppError ? error.message : undefined
+		);
+		const missedRuns = (count: number) =>
+			count === 1
+				? 'The scheduled run did not start.'
+				: `${count} consecutive scheduled runs did not start; the Date column shows the latest.`;
+		const latest = await this.backupStore.latestPlanBackup(planId);
+		const previous = latest?.progressStats?.missedScheduledRuns;
+		if (
+			latest &&
+			latest.status === 'failed' &&
+			!latest.inProgress &&
+			latest.errorMsg === errorMsg &&
+			latest.progressStats?.sourceFailure?.failureStage === 'scheduled-dispatch' &&
+			typeof previous === 'number'
+		) {
+			await this.backupStore.update(latest.id, {
+				ended: new Date(),
+				description: missedRuns(previous + 1),
+				progressStats: { ...latest.progressStats, missedScheduledRuns: previous + 1 },
+			});
+			return latest.id;
+		}
+		const repository = await this.repositories.getByPlanId(planId);
+		const backupId = generateUID();
+		const created = await this.backupStore.create({
+			id: backupId,
+			title: 'Scheduled backup not started',
+			description: missedRuns(1),
+			status: 'failed',
+			inProgress: false,
+			success: false,
+			ended: new Date(),
+			errorMsg,
+			planId,
+			storageId: plan.storageId,
+			storagePath: repository?.storagePath || plan.storagePath,
+			sourceId: plan.sourceId,
+			sourceType: plan.sourceType,
+			sourceConfig: plan.sourceConfig,
+			method: 'backup',
+			encryption: true,
+			compression: Boolean(plan.settings.compression),
+			taskStats: null,
+			progressStats: {
+				bytesProcessed: 0,
+				filesProcessed: 0,
+				total_files_processed: 0,
+				total_bytes_processed: 0,
+				sourceFailure: { failureStage: 'scheduled-dispatch', failureCode: code },
+				missedScheduledRuns: 1,
+			},
+		});
+		if (!created) return undefined;
+		await this.eventService.onFailureRecorded({
+			planId,
+			backupId,
+			error: errorMsg,
+			started: created.started || new Date(),
+		});
+		return backupId;
 	}
 
 	private async ensureSchedule(plan: Plan): Promise<void> {
@@ -1183,13 +1330,9 @@ export class RemoteBackupService {
 		// An Agent busy with a long backup sends no heartbeat but renews its lease. The
 		// new command then waits in the durable queue instead of being refused (and a
 		// scheduled run silently skipped); the Agent runs it as soon as it is free.
-		if (
-			!agent ||
-			agent.revokedAt ||
-			(!heartbeatFresh && !(await this.agentStore.hasLiveCommand(agent.agentId)))
-		) {
-			throw new AppError(409, 'Remote agent is not available.');
-		}
+		if (!agent || agent.revokedAt) throw new AgentUnavailableError('agent-unavailable');
+		if (!heartbeatFresh && !(await this.agentStore.hasLiveCommand(agent.agentId)))
+			throw new AgentUnavailableError('agent-offline');
 		const capabilities = agent.capabilities as {
 			filesystemRootsConfigured?: unknown;
 			commandTypes?: unknown;
