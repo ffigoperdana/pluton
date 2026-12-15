@@ -167,6 +167,8 @@ describe('RemoteBackupService', () => {
 			encryptionSecret
 		);
 	});
+	// An offline-Agent wait is a real timer: it must never fire into a later test file.
+	afterEach(() => service.cancelScheduledRetries());
 
 	it('rejects a remote device without the filesystem-backup capability', async () => {
 		agentStore.getAgentByDeviceId.mockResolvedValue({
@@ -1080,6 +1082,8 @@ describe('RemoteBackupService', () => {
 		await options.taskCallback(plan.id);
 		expect(repositories.createBackupAndCommand).toHaveBeenCalledTimes(1);
 		expect(agentStore.hasLiveCommand).toHaveBeenCalledWith(capableAgent.agentId);
+		// The offline tick waits for the Agent (docs/SCHEDULED_AGENT_OFFLINE.md).
+		expect((service as any).scheduledRetries.has(plan.id)).toBe(true);
 	});
 
 	it('queues a scheduled run behind a long backup instead of skipping it while the Agent renews a lease', async () => {
@@ -2065,6 +2069,25 @@ describe('RemoteBackupService', () => {
 				expect.any(String)
 			);
 			expect((service as any).eventService.onFailureRecorded).not.toHaveBeenCalled();
+		});
+
+		it('drops a pending wait when its plan is paused or removed', async () => {
+			agentStore.getAgentByDeviceId.mockResolvedValue(offlineAgent());
+			(service as any).cronManager = {
+				pauseSchedule: jest.fn().mockResolvedValue(true),
+				removeSchedulesByType: jest.fn(),
+			};
+			await tick();
+			expect(jest.getTimerCount()).toBe(1);
+			await service.pausePlan(plan.id);
+			expect(jest.getTimerCount()).toBe(0);
+
+			await tick();
+			backupStore.getAll = jest.fn().mockResolvedValue([]);
+			await service.removeManagedPlan(plan);
+			expect(jest.getTimerCount()).toBe(0);
+			await jest.advanceTimersByTimeAsync(90_000);
+			expect(backupStore.create).not.toHaveBeenCalled();
 		});
 
 		it('leaves Backup Now unchanged: an offline Agent is refused and nothing is recorded', async () => {

@@ -356,6 +356,7 @@ export class RemoteBackupService {
 			await this.eventService.onBackupCancelled({ planId: plan.id, backupId: backup.id });
 		}
 		await this.cronManager.removeSchedulesByType(plan.id, 'remote-backup');
+		this.cancelScheduledRetries(plan.id);
 		// PlanStore atomically escrows ciphertext and removes live repository/plan metadata.
 		// Do not erase the only password before that transaction can commit.
 		// This phase intentionally never deletes a remote Restic repository.
@@ -363,7 +364,20 @@ export class RemoteBackupService {
 	}
 
 	async pausePlan(planId: string): Promise<boolean> {
+		this.cancelScheduledRetries(planId);
 		return this.cronManager.pauseSchedule(planId, 'remote-backup');
+	}
+
+	/**
+	 * Drops pending offline-Agent waits of one plan, or of every plan (shutdown and tests):
+	 * a pending wait must never fire after its plan was paused or removed.
+	 */
+	cancelScheduledRetries(planId?: string): void {
+		for (const [id, timer] of this.scheduledRetries) {
+			if (planId !== undefined && id !== planId) continue;
+			clearTimeout(timer);
+			this.scheduledRetries.delete(id);
+		}
 	}
 
 	async resumePlan(planId: string): Promise<boolean> {
