@@ -6,6 +6,8 @@ import type {
 	ManagedReplicationJob,
 	ManagedReplicationPlanQueue,
 } from '../stores/ManagedReplicationStore';
+import type { BackupProgressStats } from '../types/backups';
+import { inProgressStage, remoteBackupStages } from '../utils/remoteBackupProgress';
 
 /**
  * The long reads this server runs on repositories, apart from backups, for the
@@ -53,6 +55,47 @@ export type ReplicationQueueItem = {
 	destinations: string[];
 };
 
+/** A backup stage the Activity panel names: waiting for the Agent, or an Agent lifecycle stage. */
+export type RunningBackupStage = 'queued' | (typeof remoteBackupStages)[number];
+
+/**
+ * One backup in progress (docs/ACTIVITY_RUNNING_BACKUPS.md), on this server or on an Agent.
+ * Read only: a backup is cancelled from its plan page. Names and counters only, no path,
+ * storage, command ID or diagnostics.
+ */
+export type RunningBackupItem = {
+	backupId: string;
+	plan: { id: string; name: string } | null;
+	/** The device or Agent that runs it, by name; null for this server or an unknown source. */
+	source: string | null;
+	/** True when this server runs the backup itself. */
+	local: boolean;
+	/** `queued`: accepted, waiting for its Agent, for example behind another backup there. */
+	state: 'queued' | 'running';
+	stage: RunningBackupStage;
+	attempt: number;
+	files: number;
+	bytes: number;
+	totalFiles: number;
+	totalBytes: number;
+	elapsedMs: number;
+};
+
+/** The columns the Activity panel reads of a backup in progress (BackupStore.listInProgress). */
+export type InProgressBackupRow = {
+	id: string;
+	planId: string | null;
+	status: string | null;
+	sourceType: string;
+	sourceId: string;
+	started: Date | null;
+	createdAt: Date;
+	progressStats: BackupProgressStats | null;
+};
+
+/** At most this many backups in progress are listed. */
+export const RUNNING_BACKUPS_LIMIT = 50;
+
 export type ServerActivitySources = {
 	minio?: {
 		activity(): MinioObjectActivity[];
@@ -71,10 +114,21 @@ export type ServerActivitySources = {
 	replicationQueue?: {
 		queue(): Promise<(ManagedReplicationPlanQueue & { position: number | null })[]>;
 	};
+	runningBackups?: { listInProgress(limit?: number): Promise<InProgressBackupRow[]> };
+	devices?: {
+		getById(id: string): Promise<{ name?: string | null; hostname?: string | null } | null>;
+	};
 	backups: { getById(id: string): Promise<{ planId?: string | null } | null> };
 	plans: { getById(id: string): Promise<{ id: string; title?: string | null } | null> };
 	storages: { getById(id: string): Promise<{ name?: string | null } | null> };
 };
+
+const STAGES = new Set<string>(['queued', ...remoteBackupStages]);
+/** A progress counter the panel accepts: a safe non-negative integer, else 0. */
+const counter = (value: unknown) =>
+	typeof value === 'number' && Number.isFinite(value) && value >= 0
+		? Math.min(Math.floor(value), Number.MAX_SAFE_INTEGER)
+		: 0;
 
 const PAUSED = 'Paused: a backup or replication is using the same storage server';
 const count = (value: number) => value.toLocaleString('en-US');
@@ -292,6 +346,56 @@ export class ServerActivityService {
 				(b.waitingMs ?? -1) - (a.waitingMs ?? -1) ||
 				(b.pausedMs ?? 0) - (a.pausedMs ?? 0)
 		);
+	}
+
+	/**
+	 * Backups in progress (docs/ACTIVITY_RUNNING_BACKUPS.md): running ones first, then the
+	 * queued ones, each oldest first. Read only; nothing here can stop a backup.
+	 */
+	async runningBackups(): Promise<RunningBackupItem[]> {
+		if (!this.sources.runningBackups) return [];
+		const planOf = this.planResolver();
+		const devices = new Map<string, Promise<string | null>>();
+		const deviceName = (id: string) => {
+			let name = devices.get(id);
+			if (!name) {
+				name = (this.sources.devices?.getById(id) ?? Promise.resolve(null))
+					.then(value => value?.name || value?.hostname || null)
+					.catch(() => null);
+				devices.set(id, name);
+			}
+			return name;
+		};
+		const now = Date.now();
+		const rows = await this.sources.runningBackups.listInProgress(RUNNING_BACKUPS_LIMIT);
+		const items = await Promise.all(
+			rows.map(async (row): Promise<RunningBackupItem> => {
+				const local = row.sourceId === 'main';
+				const [plan, source] = await Promise.all([
+					planOf(row.planId),
+					!local && row.sourceType === 'device' ? deviceName(row.sourceId) : null,
+				]);
+				const stats = row.progressStats;
+				const queued = row.status === 'queued';
+				const stage = queued ? 'queued' : inProgressStage(row.status, stats);
+				return {
+					backupId: row.id,
+					plan,
+					source,
+					local,
+					state: queued ? 'queued' : 'running',
+					stage: (STAGES.has(stage) ? stage : 'backing-up') as RunningBackupStage,
+					attempt: Math.max(1, counter(stats?.remoteAttempt)),
+					files: counter(stats?.filesProcessed),
+					bytes: counter(stats?.bytesProcessed),
+					totalFiles: counter(stats?.total_files_processed),
+					totalBytes: counter(stats?.total_bytes_processed),
+					elapsedMs: Math.max(0, now - (row.started || row.createdAt).getTime()),
+				};
+			})
+		);
+		// Array.prototype.sort is stable: each group keeps the store's oldest-first order.
+		return items.sort((a, b) => Number(a.state === 'queued') - Number(b.state === 'queued'));
 	}
 
 	/** Stops a read, or lets it run while a backup uses its storage server. */

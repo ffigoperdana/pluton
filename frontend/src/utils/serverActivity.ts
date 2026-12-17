@@ -37,8 +37,51 @@ export type ReplicationQueueItem = {
    destinations: string[];
 };
 
-/** Server work, and the replication queue; `replication` is null when the server could not read it. */
-export type ActivityOverview = { items: ServerActivity[]; replication: ReplicationQueueItem[] | null };
+/** An Agent lifecycle stage, or `queued` while a backup waits for its Agent. */
+export type RunningBackupStage =
+   | 'queued'
+   | 'preparing-backup'
+   | 'validating-source'
+   | 'preparing-storage'
+   | 'checking-existing-snapshot'
+   | 'preparing-database'
+   | 'pre-backup'
+   | 'dumping-database'
+   | 'preparing-repository'
+   | 'backing-up'
+   | 'verifying-snapshot'
+   | 'post-backup'
+   | 'cleanup';
+
+/**
+ * One backup in progress, on this server or on an Agent (docs/ACTIVITY_RUNNING_BACKUPS.md).
+ * Read only: a backup is cancelled from its plan page.
+ */
+export type RunningBackup = {
+   backupId: string;
+   plan: { id: string; name: string } | null;
+   /** The device or Agent that runs it; null for this server or an unknown source. */
+   source: string | null;
+   local: boolean;
+   state: 'queued' | 'running';
+   stage: RunningBackupStage;
+   attempt: number;
+   files: number;
+   bytes: number;
+   totalFiles: number;
+   totalBytes: number;
+   elapsedMs: number;
+};
+
+/**
+ * Server work, the replication queue and the backups in progress. `replication` and `backups`
+ * are null when the server could not read them.
+ */
+export type ActivityOverview = {
+   items: ServerActivity[];
+   replication: ReplicationQueueItem[] | null;
+   backups: RunningBackup[] | null;
+};
 
 export class ServerActivityError extends Error {
    readonly status: number;
@@ -114,6 +157,49 @@ export function parseReplicationQueue(data: unknown): ReplicationQueueItem[] | n
    throw new ServerActivityError('Server activity could not be verified. Retry shortly.', 0);
 }
 
+const BACKUP_STAGES: RunningBackupStage[] = [
+   'queued',
+   'preparing-backup',
+   'validating-source',
+   'preparing-storage',
+   'checking-existing-snapshot',
+   'preparing-database',
+   'pre-backup',
+   'dumping-database',
+   'preparing-repository',
+   'backing-up',
+   'verifying-snapshot',
+   'post-backup',
+   'cleanup',
+];
+
+function validRunningBackup(entry: unknown): entry is RunningBackup {
+   const value = record(entry);
+   const plan = value?.plan === null ? null : record(value?.plan);
+   return (
+      !!value &&
+      text(value.backupId, 128) &&
+      (value.backupId as string).length > 0 &&
+      (plan === null || (!!plan && text(plan.id, 128) && (plan.id as string).length > 0 && text(plan.name, 200))) &&
+      (value.source === null || text(value.source, 200)) &&
+      typeof value.local === 'boolean' &&
+      (value.state === 'queued' || value.state === 'running') &&
+      BACKUP_STAGES.includes(value.stage as RunningBackupStage) &&
+      count(value.attempt) &&
+      (value.attempt as number) >= 1 &&
+      ['files', 'bytes', 'totalFiles', 'totalBytes', 'elapsedMs'].every((key) => count(value[key]))
+   );
+}
+
+/** The backups in progress: missing (an older server) is empty, null is unreadable, anything else is refused. */
+export function parseRunningBackups(data: unknown): RunningBackup[] | null {
+   const backups = record(record(data)?.result)?.backups;
+   if (backups === undefined) return [];
+   if (backups === null) return null;
+   if (Array.isArray(backups) && backups.length <= 100 && backups.every(validRunningBackup)) return backups;
+   throw new ServerActivityError('Server activity could not be verified. Retry shortly.', 0);
+}
+
 async function request(url: string, method: 'GET' | 'POST', signal?: AbortSignal) {
    const response = await fetch(url, { method, credentials: 'include', cache: 'no-store', redirect: 'error', signal });
    const data: unknown = await response.json().catch(() => undefined);
@@ -128,10 +214,10 @@ export async function fetchServerActivity(api: string, signal?: AbortSignal) {
    return parseServerActivity(await request(`${api}/activity`, 'GET', signal));
 }
 
-/** Server work and the replication queue, from one request. */
+/** Server work, the replication queue and the backups in progress, from one request. */
 export async function fetchActivityOverview(api: string, signal?: AbortSignal): Promise<ActivityOverview> {
    const data = await request(`${api}/activity`, 'GET', signal);
-   return { items: parseServerActivity(data), replication: parseReplicationQueue(data) };
+   return { items: parseServerActivity(data), replication: parseReplicationQueue(data), backups: parseRunningBackups(data) };
 }
 
 /**

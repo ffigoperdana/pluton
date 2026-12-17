@@ -424,6 +424,8 @@ export async function createApp(): Promise<{ app: Express; shutdown: () => Promi
 		prepared: preparedSnapshotIndexService,
 		replication: managedReplicationStore,
 		replicationQueue: managedReplicationService,
+		runningBackups: backupStore,
+		devices: deviceStore,
 		backups: backupStore,
 		plans: planStore,
 		storages: storageStore,

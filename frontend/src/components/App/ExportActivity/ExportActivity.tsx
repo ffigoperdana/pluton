@@ -15,9 +15,18 @@ import {
    setReplicationPaused,
    type ActivityOverview,
    type ReplicationQueueItem,
+   type RunningBackup,
    type ServerActivity,
 } from '../../../utils/serverActivity';
-import { ACTIVITY_ICONS, activityPage, exportStatus, splitExports, type ActivityPage, type ActivityTone } from '../../../utils/activityView';
+import {
+   ACTIVITY_ICONS,
+   activityPage,
+   exportStatus,
+   runningBackupText,
+   splitExports,
+   type ActivityPage,
+   type ActivityTone,
+} from '../../../utils/activityView';
 import styles from './ExportActivity.module.scss';
 
 const Pill = ({ tone, icon, children }: { tone: ActivityTone; icon?: string; children: string }) => (
@@ -90,10 +99,40 @@ function queueText(entry: ReplicationQueueItem) {
    };
 }
 
+/** One backup in progress (docs/ACTIVITY_RUNNING_BACKUPS.md): read only, with a link to its plan. */
+const BackupRow = ({ backup }: { backup: RunningBackup }) => {
+   const words = runningBackupText(backup);
+   return (
+      <li className={styles.card}>
+         <span className={`${styles.kind} ${styles[words.tone] || ''}`} aria-hidden="true">
+            <Icon type="backup" size={16} />
+         </span>
+         <div className={styles.body}>
+            <div className={styles.titleRow}>
+               <strong>{backup.plan ? backup.plan.name : 'Unknown plan'}</strong>
+               <Pill tone={words.tone} icon={backup.state === 'queued' ? 'clock' : 'loading'}>
+                  {words.pill}
+               </Pill>
+            </div>
+            <span className={styles.meta}>{words.meta}</span>
+            <span className={styles.progress}>{words.progress}</span>
+            {backup.plan && (
+               <div className={styles.actions}>
+                  <a className={styles.link} href={`/plan/${encodeURIComponent(backup.plan.id)}`}>
+                     Open plan
+                  </a>
+               </div>
+            )}
+         </div>
+      </li>
+   );
+};
+
 /**
- * The Activity button: what the server is reading from repositories apart from backups
- * (docs/BACKUP_PRIORITY.md), the replication queue per plan with Pause and Resume
- * (docs/ACTIVITY_REPLICATION_QUEUE.md), and the background exports of this session owner.
+ * The Activity button: the backups in progress (docs/ACTIVITY_RUNNING_BACKUPS.md), what the
+ * server is reading from repositories apart from backups (docs/BACKUP_PRIORITY.md), the
+ * replication queue per plan with Pause and Resume (docs/ACTIVITY_REPLICATION_QUEUE.md), and
+ * the background exports of this session owner.
  */
 export default function ExportActivity() {
    const { jobs, error, checking, manager } = useExportActivity();
@@ -105,7 +144,7 @@ export default function ExportActivity() {
    const [showEarlier, setShowEarlier] = useState(false);
    const [confirmPause, setConfirmPause] = useState<string>();
    const [queueNotice, setQueueNotice] = useState<{ text: string; failed: boolean }>();
-   const [pages, setPages] = useState({ server: 1, queue: 1, current: 1, earlier: 1 });
+   const [pages, setPages] = useState({ backups: 1, server: 1, queue: 1, current: 1, earlier: 1 });
    const turn = (list: keyof typeof pages) => (page: number) => setPages((value) => ({ ...value, [list]: page }));
    const client = useQueryClient();
    const server = useQuery<ActivityOverview, Error>({
@@ -119,17 +158,24 @@ export default function ExportActivity() {
    const activities = server.data?.items || [];
    // null: the server could not read the queue; undefined: not loaded yet.
    const queue = server.data ? server.data.replication : undefined;
-   const queued = (queue || []).filter((entry) => entry.state === 'waiting').length;
+   // null: the server could not read the backups in progress; undefined: not loaded yet.
+   const backups = server.data ? server.data.backups : undefined;
+   const backupsRunning = (backups || []).filter((backup) => backup.state === 'running').length;
+   const backupsQueued = (backups || []).length - backupsRunning;
+   const replicationQueued = (queue || []).filter((entry) => entry.state === 'waiting').length;
+   // The button counts a queued backup (waiting for its Agent) with the plans queued for replication.
+   const queued = replicationQueued + backupsQueued;
    const held = (queue || []).find((entry) => entry.uncertain > 0);
    const item = jobs.find((value) => value.job.id === selected);
    const exports = splitExports(jobs);
+   const backupView = activityPage(backups || [], pages.backups);
    const serverView = activityPage(activities, pages.server);
    const queueView = activityPage(queue || [], pages.queue);
    const currentView = activityPage(exports.current, pages.current);
    const earlierView = activityPage(exports.earlier, pages.earlier);
    // Finished exports are history, not work: they never count as running.
    const exportCount = jobs.filter(({ job }) => reliableActive(job) || job.cleanupPending).length;
-   const count = activities.length + exportCount;
+   const count = backupsRunning + activities.length + exportCount;
    const waiting = activities.filter((activity) => activity.state === 'paused').length;
    const tone = error ? styles.alert : waiting ? styles.waiting : count || queued ? styles.running : '';
    const pauseReplication = async (planId: string, paused: boolean) => {
@@ -288,7 +334,7 @@ export default function ExportActivity() {
                   setActionError('');
                   setQueueNotice(undefined);
                   setShowEarlier(false);
-                  setPages({ server: 1, queue: 1, current: 1, earlier: 1 });
+                  setPages({ backups: 1, server: 1, queue: 1, current: 1, earlier: 1 });
                }}
                width="640px"
                stableLayout
@@ -315,19 +361,46 @@ export default function ExportActivity() {
                ) : (
                   <div className={styles.panel}>
                      <div className={styles.summary}>
+                        <span className={`${styles.stat} ${backupsRunning ? styles.running : backupsQueued ? styles.waiting : ''}`}>
+                           <strong>{backupsRunning}</strong> {backupsRunning === 1 ? 'backup' : 'backups'} running
+                           {backupsQueued ? `, ${backupsQueued} queued` : ''}
+                        </span>
                         <span className={`${styles.stat} ${activities.length - waiting ? styles.running : ''}`}>
                            <strong>{activities.length - waiting}</strong> running on the server
                         </span>
                         <span className={`${styles.stat} ${waiting ? styles.waiting : ''}`}>
                            <strong>{waiting}</strong> waiting for backup
                         </span>
-                        <span className={`${styles.stat} ${queued ? styles.waiting : ''}`}>
-                           <strong>{queued}</strong> {queued === 1 ? 'plan' : 'plans'} queued for replication
+                        <span className={`${styles.stat} ${replicationQueued ? styles.waiting : ''}`}>
+                           <strong>{replicationQueued}</strong> {replicationQueued === 1 ? 'plan' : 'plans'} queued for replication
                         </span>
                         <span className={`${styles.stat} ${exportCount ? styles.running : ''}`}>
                            <strong>{exportCount}</strong> {exportCount === 1 ? 'export' : 'exports'} in progress
                         </span>
                      </div>
+
+                     <section className={styles.section} aria-labelledby="activity-backups">
+                        <h3 id="activity-backups" className={styles.heading}>
+                           <Icon type="backup" size={15} /> Backups
+                        </h3>
+                        <p className={styles.hint}>
+                           <Icon type="info" size={13} /> Backups running now, on this server or on an Agent host, and backups queued for their Agent.
+                           The long reads below wait for a backup on the same storage server. To follow or cancel a backup, open its plan.
+                        </p>
+                        {backups === null && <p role="alert">The backups in progress could not be read. They are checked again shortly.</p>}
+                        {backups && !backups.length && (
+                           <div className={styles.empty}>
+                              <Icon type="check-circle" size={22} />
+                              <p>No backup is running.</p>
+                           </div>
+                        )}
+                        <ul className={styles.list}>
+                           {backupView.items.map((backup) => (
+                              <BackupRow key={backup.backupId} backup={backup} />
+                           ))}
+                        </ul>
+                        <Pager label="Backup pages" view={backupView} onPage={turn('backups')} />
+                     </section>
 
                      <section className={styles.section} aria-labelledby="activity-server">
                         <h3 id="activity-server" className={styles.heading}>

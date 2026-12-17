@@ -7,6 +7,7 @@ import { AppError, NotFoundError } from '../../src/utils/AppError';
 import { BackupPriorityError } from '../../src/services/BackupPriorityGuard';
 import type {
 	ReplicationQueueItem,
+	RunningBackupItem,
 	ServerActivity,
 } from '../../src/services/ServerActivityService';
 
@@ -44,10 +45,29 @@ const QUEUED: ReplicationQueueItem = {
 	pausedMs: null,
 	destinations: ['Replica SFTP'],
 };
+const RUNNING: RunningBackupItem = {
+	backupId: 'backup-07',
+	plan: { id: 'plan-03', name: 'Example filestore' },
+	source: 'app-01',
+	local: false,
+	state: 'running',
+	stage: 'backing-up',
+	attempt: 1,
+	files: 24_376,
+	bytes: 25_000_000_000,
+	totalFiles: 24_376,
+	totalBytes: 25_000_000_000,
+	elapsedMs: 240_000,
+};
 
 describe('Activity Routes', () => {
 	let app: Express;
-	let service: { list: jest.Mock; act: jest.Mock; replicationQueue: jest.Mock };
+	let service: {
+		list: jest.Mock;
+		act: jest.Mock;
+		replicationQueue: jest.Mock;
+		runningBackups: jest.Mock;
+	};
 
 	const setupAuthMock = (authenticated: boolean) => {
 		if (authenticated) {
@@ -76,6 +96,7 @@ describe('Activity Routes', () => {
 			list: jest.fn().mockResolvedValue([ITEM]),
 			act: jest.fn().mockResolvedValue({ done: true }),
 			replicationQueue: jest.fn().mockResolvedValue([QUEUED]),
+			runningBackups: jest.fn().mockResolvedValue([RUNNING]),
 		};
 		app = express();
 		app.use(express.json());
@@ -94,6 +115,7 @@ describe('Activity Routes', () => {
 			expect(result.status).toBe(401);
 			expect(service.list).not.toHaveBeenCalled();
 			expect(service.replicationQueue).not.toHaveBeenCalled();
+			expect(service.runningBackups).not.toHaveBeenCalled();
 			expect(service.act).not.toHaveBeenCalled();
 		});
 
@@ -114,17 +136,22 @@ describe('Activity Routes', () => {
 			expect(result.headers['cache-control']).toBe('private, no-store');
 			expect(result.body).toEqual({
 				success: true,
-				result: { items: [ITEM], replication: [QUEUED] },
+				result: { items: [ITEM], replication: [QUEUED], backups: [RUNNING] },
 			});
 			expect(service.list).toHaveBeenCalledTimes(1);
+			expect(service.runningBackups).toHaveBeenCalledTimes(1);
 		});
 
 		it('lists an empty activity', async () => {
 			service.list.mockResolvedValue([]);
 			service.replicationQueue.mockResolvedValue([]);
+			service.runningBackups.mockResolvedValue([]);
 			const result = await request(app).get('/api/activity');
 			expect(result.status).toBe(200);
-			expect(result.body).toEqual({ success: true, result: { items: [], replication: [] } });
+			expect(result.body).toEqual({
+				success: true,
+				result: { items: [], replication: [], backups: [] },
+			});
 		});
 
 		it('still lists the activity when the replication queue cannot be read, without the reason', async () => {
@@ -133,7 +160,21 @@ describe('Activity Routes', () => {
 			);
 			const result = await request(app).get('/api/activity');
 			expect(result.status).toBe(200);
-			expect(result.body).toEqual({ success: true, result: { items: [ITEM], replication: null } });
+			expect(result.body).toEqual({
+				success: true,
+				result: { items: [ITEM], replication: null, backups: [RUNNING] },
+			});
+			expect(JSON.stringify(result.body)).not.toContain('SQLITE_BUSY');
+		});
+
+		it('still lists the activity when the backups in progress cannot be read, without the reason', async () => {
+			service.runningBackups.mockRejectedValue(new Error('SQLITE_BUSY /var/lib/pluton/db.sqlite'));
+			const result = await request(app).get('/api/activity');
+			expect(result.status).toBe(200);
+			expect(result.body).toEqual({
+				success: true,
+				result: { items: [ITEM], replication: [QUEUED], backups: null },
+			});
 			expect(JSON.stringify(result.body)).not.toContain('SQLITE_BUSY');
 		});
 

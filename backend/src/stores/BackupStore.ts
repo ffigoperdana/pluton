@@ -160,6 +160,30 @@ export class BackupStore {
 		return rows.flatMap(row => (row.storageId ? [row.storageId] : []));
 	}
 
+	/**
+	 * Backups in progress, oldest first, for the Activity panel
+	 * (docs/ACTIVITY_RUNNING_BACKUPS.md). A narrow projection: no source configuration,
+	 * storage path or error text. Like the plan page, every row still in progress counts,
+	 * however old, because an Agent upload can run for days.
+	 */
+	async listInProgress(limit = 50) {
+		return this.db
+			.select({
+				id: backups.id,
+				planId: backups.planId,
+				status: backups.status,
+				sourceType: backups.sourceType,
+				sourceId: backups.sourceId,
+				started: backups.started,
+				createdAt: backups.createdAt,
+				progressStats: backups.progressStats,
+			})
+			.from(backups)
+			.where(sql`coalesce(${backups.inProgress},0)=1`)
+			.orderBy(sql`coalesce(${backups.started}, ${backups.createdAt})`, backups.id)
+			.limit(limit);
+	}
+
 	/** The latest completed backup of each plan, for at most `maxPlans` plans. */
 	async latestCompletedBackupIds(maxPlans = 200): Promise<string[]> {
 		const plans = await this.db
