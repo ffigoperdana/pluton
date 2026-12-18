@@ -88,7 +88,9 @@ or credential.
 
 The floating button (formerly **Exports**) is now **Activity**. It polls every
 15 seconds, and every 3 seconds while open, and shows the server reads above the
-existing background exports.
+existing background exports. The same answer also lists the backups in progress,
+read only, above the server reads
+([ACTIVITY_RUNNING_BACKUPS.md](ACTIVITY_RUNNING_BACKUPS.md)).
 
 ## Tests
 

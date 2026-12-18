@@ -1,5 +1,6 @@
 import {
 	ServerActivityService,
+	type InProgressBackupRow,
 	type ServerActivity,
 	type ServerActivitySources,
 } from '../../src/services/ServerActivityService';
@@ -650,6 +651,235 @@ describe('ServerActivityService', () => {
 			const { service: queued, queue } = withQueue([]);
 			queue.mockRejectedValueOnce(new Error('database is locked'));
 			await expect(queued.replicationQueue()).rejects.toThrow('database is locked');
+		});
+	});
+
+	describe('runningBackups (docs/ACTIVITY_RUNNING_BACKUPS.md)', () => {
+		const row = (id: string, patch: Partial<InProgressBackupRow> = {}): InProgressBackupRow => ({
+			id,
+			planId: 'plan-01',
+			status: 'started',
+			sourceType: 'device',
+			sourceId: 'agent-01',
+			started: new Date(NOW - 240_000),
+			createdAt: new Date(NOW - 300_000),
+			progressStats: {
+				backupStage: 'backing-up',
+				remoteAttempt: 1,
+				remoteCommandId: 'command-private',
+				bytesProcessed: 25_000,
+				filesProcessed: 120,
+				total_bytes_processed: 50_000,
+				total_files_processed: 240,
+				sourceFailure: {
+					failureStage: 'restic-backup',
+					failureCode: 'source-entry-inaccessible',
+					paths: [PRIVATE.dataDir],
+				} as any,
+			},
+			...patch,
+		});
+		const withRows = (rows: InProgressBackupRow[]) => {
+			const listInProgress = jest.fn(async (_limit?: number) => rows);
+			const devices = {
+				getById: jest.fn(async (id: string) =>
+					id === 'agent-01'
+						? { name: 'app-01', hostname: 'app-01.example.internal' }
+						: id === 'agent-02'
+							? { name: '', hostname: 'db-01.example.internal' }
+							: null
+				),
+			};
+			return {
+				listInProgress,
+				devices,
+				service: new ServerActivityService({
+					...(sources as unknown as ServerActivitySources),
+					runningBackups: { listInProgress },
+					devices,
+				}),
+			};
+		};
+
+		it('is empty when the server has no source of backups in progress', async () => {
+			await expect(service.runningBackups()).resolves.toEqual([]);
+		});
+
+		it('describes an Agent backup with its plan, Agent, stage and counters', async () => {
+			const { service: running, listInProgress } = withRows([row('backup-07')]);
+			expect(await running.runningBackups()).toEqual([
+				{
+					backupId: 'backup-07',
+					plan: { id: 'plan-01', name: 'Odoo production' },
+					source: 'app-01',
+					local: false,
+					state: 'running',
+					stage: 'backing-up',
+					attempt: 1,
+					files: 120,
+					bytes: 25_000,
+					totalFiles: 240,
+					totalBytes: 50_000,
+					elapsedMs: 240_000,
+				},
+			]);
+			expect(listInProgress).toHaveBeenCalledWith(50);
+		});
+
+		it('lists running backups first, then queued ones, each in the order of the store', async () => {
+			const { service: running } = withRows([
+				row('backup-a', { status: 'queued', progressStats: null }),
+				row('backup-b'),
+				row('backup-c', { status: 'queued', planId: 'plan-02' }),
+				row('backup-d', { planId: 'plan-02' }),
+			]);
+			const items = await running.runningBackups();
+			expect(items.map(item => [item.backupId, item.state, item.stage])).toEqual([
+				['backup-b', 'running', 'backing-up'],
+				['backup-d', 'running', 'backing-up'],
+				['backup-a', 'queued', 'queued'],
+				['backup-c', 'queued', 'queued'],
+			]);
+		});
+
+		it('names a backup this server runs as local, without looking up a device', async () => {
+			const { service: running, devices } = withRows([
+				row('backup-local', { sourceId: 'main', progressStats: null }),
+			]);
+			expect((await running.runningBackups())[0]).toMatchObject({
+				local: true,
+				source: null,
+				state: 'running',
+				stage: 'backing-up',
+				attempt: 1,
+				files: 0,
+				bytes: 0,
+			});
+			expect(devices.getById).not.toHaveBeenCalled();
+		});
+
+		it('falls back to the hostname, and to no name for an unknown or failing device', async () => {
+			const { service: running, devices } = withRows([
+				row('backup-1', { sourceId: 'agent-02' }),
+				row('backup-2', { sourceId: 'agent-gone' }),
+				row('backup-3', { sourceId: 'agent-broken' }),
+				row('backup-4', { sourceType: 'storage', sourceId: 'storage-a' }),
+			]);
+			devices.getById.mockImplementation(async (id: string) => {
+				if (id === 'agent-broken') throw new Error('database is locked');
+				return id === 'agent-02' ? { name: '', hostname: 'db-01.example.internal' } : null;
+			});
+			const items = await running.runningBackups();
+			expect(items.map(item => item.source)).toEqual(['db-01.example.internal', null, null, null]);
+			expect(devices.getById.mock.calls.map(call => call[0])).toEqual([
+				'agent-02',
+				'agent-gone',
+				'agent-broken',
+			]);
+		});
+
+		it('maps a legacy lifecycle stage, and reports an unknown stage as backing up', async () => {
+			const { service: running } = withRows([
+				row('backup-legacy', {
+					progressStats: { lifecycleStage: 'database-dump-started' } as any,
+				}),
+				row('backup-odd', { progressStats: { backupStage: 'rm -rf /' } as any }),
+				row('backup-db', { progressStats: { backupStage: 'dumping-database' } as any }),
+			]);
+			expect((await running.runningBackups()).map(item => item.stage)).toEqual([
+				'dumping-database',
+				'backing-up',
+				'dumping-database',
+			]);
+		});
+
+		it('reports bad counters as zero, a retried command by its attempt and never a negative time', async () => {
+			const { service: running } = withRows([
+				row('backup-07', {
+					started: null,
+					createdAt: new Date(NOW + 5_000),
+					progressStats: {
+						remoteAttempt: 3,
+						bytesProcessed: -1,
+						filesProcessed: Number.NaN,
+						total_bytes_processed: Number.POSITIVE_INFINITY,
+						total_files_processed: 12.7,
+					} as any,
+				}),
+				row('backup-08', {
+					progressStats: { bytesProcessed: 2 ** 60, filesProcessed: '12' } as any,
+				}),
+			]);
+			const [bad, huge] = await running.runningBackups();
+			expect(bad).toMatchObject({
+				attempt: 3,
+				bytes: 0,
+				files: 0,
+				totalBytes: 0,
+				totalFiles: 12,
+				elapsedMs: 0,
+			});
+			expect(huge).toMatchObject({ attempt: 1, bytes: Number.MAX_SAFE_INTEGER, files: 0 });
+		});
+
+		it('resolves each plan and device once, and names a gone or untitled plan as the other lists do', async () => {
+			const { service: running, devices } = withRows([
+				row('backup-1'),
+				row('backup-2'),
+				row('backup-3', { planId: 'plan-gone' }),
+				row('backup-4', { planId: 'plan-untitled' }),
+				row('backup-5', { planId: null }),
+			]);
+			const items = await running.runningBackups();
+			expect(items.map(item => item.plan)).toEqual([
+				{ id: 'plan-01', name: 'Odoo production' },
+				{ id: 'plan-01', name: 'Odoo production' },
+				null,
+				{ id: 'plan-untitled', name: 'plan-untitled' },
+				null,
+			]);
+			expect(sources.plans.getById.mock.calls.map(call => call[0])).toEqual([
+				'plan-01',
+				'plan-gone',
+				'plan-untitled',
+			]);
+			expect(devices.getById).toHaveBeenCalledTimes(1);
+		});
+
+		it('carries no command ID, diagnostics, path or other private value', async () => {
+			const { service: running } = withRows([row('backup-07')]);
+			const [item] = await running.runningBackups();
+			expect(Object.keys(item).sort()).toEqual(
+				[
+					'attempt',
+					'backupId',
+					'bytes',
+					'elapsedMs',
+					'files',
+					'local',
+					'plan',
+					'source',
+					'stage',
+					'state',
+					'totalBytes',
+					'totalFiles',
+				].sort()
+			);
+			const text = JSON.stringify(item);
+			for (const value of [
+				...Object.values(PRIVATE),
+				'command-private',
+				'source-entry-inaccessible',
+				'app-01.example.internal',
+				'agent-01',
+			])
+				expect(text).not.toContain(value);
+		});
+
+		it('passes a failure of the store through', async () => {
+			const { service: running, listInProgress } = withRows([]);
+			listInProgress.mockRejectedValueOnce(new Error('database is locked'));
+			await expect(running.runningBackups()).rejects.toThrow('database is locked');
 		});
 	});
 

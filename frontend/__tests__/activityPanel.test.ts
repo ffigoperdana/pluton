@@ -524,6 +524,148 @@ test('earlier exports page five at a time', async () => {
    }
 });
 
+const agentBackup = {
+   backupId: 'backup-07',
+   plan: { id: 'plan-07', name: 'Example filestore' },
+   source: 'app-01',
+   local: false,
+   state: 'running',
+   stage: 'backing-up',
+   attempt: 1,
+   files: 24_376,
+   bytes: 25_459_520_000,
+   totalFiles: 24_376,
+   totalBytes: 25_459_520_000,
+   elapsedMs: 240_000,
+};
+const localBackup = {
+   ...agentBackup,
+   backupId: 'backup-08',
+   plan: { id: 'plan-08', name: 'Example local share' },
+   source: null,
+   local: true,
+   files: 0,
+   bytes: 0,
+   elapsedMs: 30_000,
+};
+const queuedBackup = {
+   ...agentBackup,
+   backupId: 'backup-09',
+   plan: { id: 'plan-09', name: 'Example database dump' },
+   source: 'db-01',
+   state: 'queued',
+   stage: 'queued',
+   attempt: 2,
+   files: 0,
+   bytes: 0,
+};
+const withBackups = (backups: unknown, items: unknown[] = []) => ({
+   status: 200,
+   body: { success: true, result: { items, replication: [], backups } },
+});
+const backupRows = (view: Awaited<ReturnType<typeof render>>) => [...view.body().querySelectorAll('section[aria-labelledby="activity-backups"] li')];
+
+test('the Backups section lists backups in progress read only, with a link to each plan (docs/ACTIVITY_RUNNING_BACKUPS.md)', async () => {
+   const view = await render(() => withBackups([agentBackup, localBackup, queuedBackup], [held]));
+   try {
+      // Running backups count as running work, a backup waiting for its Agent as queued.
+      await view.until(() => view.trigger().textContent === 'Activity · 3 running · 1 queued · waiting for backup', 'button text');
+      await view.open();
+      await view.until(() => backupRows(view).length === 3, 'backup rows');
+      assert.match(view.text(), /2 backups running, 1 queued/);
+      assert.match(view.text(), /0 plans queued for replication/);
+      assert.match(view.text(), /To follow or cancel a backup, open its plan\./);
+
+      const [agent, local, queued] = backupRows(view);
+      assert.equal(agent.querySelector('strong')!.textContent, 'Example filestore');
+      assert.match(agent.textContent!, /Running/);
+      assert.match(agent.textContent!, /app-01 · backup backup-07 · 4 min/);
+      assert.match(agent.textContent!, /Backing up · 24,376 files · 23\.7 GiB processed/);
+      assert.doesNotMatch(agent.textContent!, /attempt/);
+
+      assert.match(local.textContent!, /This server · backup backup-08 · less than a minute/);
+      // No counter yet: only the stage.
+      assert.match(local.textContent!, /Backing up(?! ·)/);
+      assert.doesNotMatch(local.textContent!, /files/);
+
+      assert.match(queued.textContent!, /Queued/);
+      assert.match(queued.textContent!, /db-01 · backup backup-09/);
+      assert.match(queued.textContent!, /Queued — waiting for agent · attempt 2/);
+
+      // Read only: a link to the plan page, no button and no request that changes anything.
+      for (const row of [agent, local, queued]) assert.deepEqual(view.labels(row), []);
+      assert.deepEqual(
+         [agent, local, queued].map((row) => row.querySelector('a')!.getAttribute('href')),
+         ['/plan/plan-07', '/plan/plan-08', '/plan/plan-09'],
+      );
+      assert.equal(view.posts().length, 0);
+      // The Backups section comes before Server work.
+      const headings = [...view.body().querySelectorAll('h3')].map((heading) => heading.textContent?.trim());
+      assert.ok(headings.indexOf('Backups') < headings.indexOf('Server work'), headings.join(', '));
+   } finally {
+      await view.cleanup();
+   }
+});
+
+test('a backup of an unknown plan or source, and many backups, are still shown', async () => {
+   const many = Array.from({ length: 7 }, (_, index) => ({
+      ...agentBackup,
+      backupId: `backup-1${index}`,
+      plan: { id: `plan-1${index}`, name: `Example plan ${index + 1}` },
+   }));
+   const view = await render(() => withBackups([{ ...agentBackup, plan: null, source: null, local: false, backupId: 'backup-gone' }, ...many]));
+   try {
+      await view.open();
+      await view.until(() => backupRows(view).length === 5, 'first page');
+      const [gone] = backupRows(view);
+      assert.equal(gone.querySelector('strong')!.textContent, 'Unknown plan');
+      assert.match(gone.textContent!, /Unknown source · backup backup-gone/);
+      assert.equal(gone.querySelector('a'), null);
+      const pager = view.body().querySelector('nav[aria-label="Backup pages"]')!;
+      assert.match(pager.textContent!, /1–5 of 8/);
+      await view.click(pager, 'Next');
+      assert.deepEqual(
+         backupRows(view).map((row) => row.querySelector('strong')!.textContent),
+         ['Example plan 5', 'Example plan 6', 'Example plan 7'],
+      );
+   } finally {
+      await view.cleanup();
+   }
+});
+
+test('no backup, an older server and unreadable backups are explained, and the rest of the panel still shows', async () => {
+   let answer: { status: number; body: unknown } = withBackups([]);
+   const view = await render(() => answer);
+   const alerts = () => [...view.body().querySelectorAll('[role="alert"]')].map((value) => value.textContent);
+   try {
+      await view.open();
+      await view.until(() => view.text().includes('No backup is running.'), 'no backup');
+      assert.match(view.text(), /0 backups running/);
+      assert.equal(view.trigger().textContent, 'Activity');
+
+      // An older server sends no backups: none are shown, without an error.
+      answer = list([indexing]);
+      await view.open();
+      await view.until(() => view.trigger().textContent === 'Activity · 1 running', 'older server');
+      assert.match(view.text(), /No backup is running\./);
+      assert.deepEqual(alerts(), []);
+
+      answer = withBackups(null, [indexing]);
+      await view.open();
+      await view.until(() => view.text().includes('The backups in progress could not be read.'), 'unreadable backups');
+      assert.doesNotMatch(view.text(), /No backup is running/);
+      assert.match(view.entry('Browse index').textContent!, /120,000 entries indexed/);
+
+      // One backup that cannot be verified refuses the whole answer.
+      answer = withBackups([{ ...agentBackup, stage: 'rm -rf /' }], [indexing]);
+      await view.open();
+      await view.until(() => view.text().includes('Server activity could not be verified. Retry shortly.'), 'unverified backups');
+      assert.doesNotMatch(view.text(), /rm -rf/);
+   } finally {
+      await view.cleanup();
+   }
+});
+
 const running = { ...replication, plan: { id: 'plan-01', name: 'Example app' }, backupId: 'backup-01' };
 const queueEntry = (name: string, id: string, patch: Record<string, unknown> = {}) => ({
    plan: { id, name },

@@ -23,10 +23,11 @@ Jika hasilnya dibutuhkan segera, klik **Run now** pada pesan menunggu. Proses it
 
 ## Panel Activity
 
-Tombol mengambang di kanan bawah (sebelumnya **Exports**) sekarang bernama **Activity**. Tombol ini menampilkan jumlah proses yang berjalan, jumlah plan yang antre replikasi (_queued_), dan _waiting for backup_ bila ada yang sedang menunggu. Export yang sudah selesai, gagal, atau kedaluwarsa tidak ikut dihitung. Bila tidak ada yang berjalan atau antre, tombol hanya bertuliskan **Activity**.
+Tombol mengambang di kanan bawah (sebelumnya **Exports**) sekarang bernama **Activity**. Tombol ini menampilkan jumlah proses yang berjalan (termasuk backup yang sedang berjalan), jumlah yang antre (_queued_: plan yang antre replikasi dan backup yang menunggu Agent-nya), dan _waiting for backup_ bila ada yang sedang menunggu. Export yang sudah selesai, gagal, atau kedaluwarsa tidak ikut dihitung. Bila tidak ada yang berjalan atau antre, tombol hanya bertuliskan **Activity**.
 
-Bagian atas panel merangkum jumlah proses yang berjalan, yang menunggu backup, plan yang antre replikasi, dan export yang sedang disiapkan. Setiap daftar menampilkan 5 kartu per halaman; bila lebih, gunakan **Previous** dan **Next** di bawah daftar, sehingga panel tidak memanjang walaupun prosesnya banyak. Isi panel:
+Bagian atas panel merangkum jumlah backup yang berjalan, proses server yang berjalan, yang menunggu backup, plan yang antre replikasi, dan export yang sedang disiapkan. Setiap daftar menampilkan 5 kartu per halaman; bila lebih, gunakan **Previous** dan **Next** di bawah daftar, sehingga panel tidak memanjang walaupun prosesnya banyak. Isi panel:
 
+- **Backups**: backup yang sedang berjalan, di server ini atau di Agent, dan backup yang antre menunggu Agent-nya. Setiap kartu menampilkan nama plan, status (_Running_ atau _Queued_), Agent (atau _This server_), ID backup, lama berjalan, tahap backup seperti di halaman plan (misalnya _Backing up_ atau _Dumping database_), serta jumlah file dan ukuran yang sudah diproses bila Agent sudah melaporkannya. Bagian ini hanya untuk melihat: untuk mengikuti detail atau membatalkan backup, klik **Open plan**.
 - **Server work**: daftar MinIO, katalog lampiran, index Browse, perbandingan snapshot, dan replikasi yang sedang berjalan. Setiap kartu menampilkan status (_Running_ atau _Waiting for backup_), plan, backup, lama berjalan, dan progres.
   - **Stop…** menghentikan proses setelah konfirmasi. Progres yang sudah ada dibuang. Daftar atau index yang dihentikan tidak dimulai lagi sampai **Retry** diklik.
   - **Run now** muncul pada proses yang sedang menunggu backup.
@@ -40,4 +41,4 @@ Bagian atas panel merangkum jumlah proses yang berjalan, yang menunggu backup, p
   - Bila ada salinan _Uncertain_, tidak ada replikasi yang berjalan sampai administrator meninjaunya; panel menyebut plan mana.
 - **Exports**: export arsip di latar belakang. Yang tampil langsung hanya export yang sedang disiapkan, menunggu pembersihan, atau siap diunduh, dari yang terbaru. Export yang gagal, dibatalkan, atau kedaluwarsa dilipat di **Show earlier exports**. Riwayat ini tidak perlu dihapus manual: server menyimpan paling banyak 64 export dan membuang yang terlama yang sudah selesai saat export baru dimulai.
 
-Backup sendiri tidak tampil di panel ini. Lihat riwayat backup di halaman plan.
+Panel ini hanya menampilkan backup yang sedang berjalan atau antre. Riwayat backup yang sudah selesai atau gagal tetap dilihat di halaman plan.

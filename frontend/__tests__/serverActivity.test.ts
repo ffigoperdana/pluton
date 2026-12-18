@@ -7,9 +7,11 @@ import {
    fetchActivityOverview,
    fetchServerActivity,
    parseReplicationQueue,
+   parseRunningBackups,
    parseServerActivity,
    setReplicationPaused,
    type ReplicationQueueItem,
+   type RunningBackup,
    type ServerActivity,
 } from '../src/utils/serverActivity.ts';
 
@@ -319,7 +321,8 @@ test('reads server work and the replication queue in one request', async () => {
    await withFetch(
       () => Response.json({ success: true, result: { items: [paused], replication: [queued] } }),
       async (calls) => {
-         assert.deepEqual(await fetchActivityOverview(api), { items: [paused], replication: [queued] });
+         // An older server sends no backups in progress: none are shown.
+         assert.deepEqual(await fetchActivityOverview(api), { items: [paused], replication: [queued], backups: [] });
          assert.equal(calls.length, 1);
          assert.equal(calls[0].url, `${api}/activity`);
          assert.equal(calls[0].options?.credentials, 'include');
@@ -329,6 +332,100 @@ test('reads server work and the replication queue in one request', async () => {
    // One unverified part refuses the whole answer.
    await withFetch(
       () => Response.json({ success: true, result: { items: [paused], replication: [{ ...queued, state: 'x' }] } }),
+      async () => {
+         await assert.rejects(fetchActivityOverview(api), /could not be verified/);
+      },
+   );
+});
+
+const backup: RunningBackup = {
+   backupId: 'backup-07',
+   plan: { id: 'plan-03', name: 'Example filestore' },
+   source: 'app-01',
+   local: false,
+   state: 'running',
+   stage: 'backing-up',
+   attempt: 1,
+   files: 24_376,
+   bytes: 25_000_000_000,
+   totalFiles: 24_376,
+   totalBytes: 25_000_000_000,
+   elapsedMs: 240_000,
+};
+const backupsBody = (backups: unknown) => ({ success: true, result: { items: [], replication: [], backups } });
+
+test('accepts verified backups in progress, an unreadable list, and none from an older server (docs/ACTIVITY_RUNNING_BACKUPS.md)', () => {
+   const local: RunningBackup = { ...backup, backupId: 'backup-08', plan: null, source: null, local: true, files: 0, bytes: 0 };
+   const queuedBackup: RunningBackup = { ...backup, backupId: 'backup-09', state: 'queued', stage: 'queued', attempt: 2 };
+   assert.deepEqual(parseRunningBackups(backupsBody([backup, local, queuedBackup])), [backup, local, queuedBackup]);
+   for (const stage of [
+      'queued',
+      'preparing-backup',
+      'validating-source',
+      'preparing-storage',
+      'checking-existing-snapshot',
+      'preparing-database',
+      'pre-backup',
+      'dumping-database',
+      'preparing-repository',
+      'backing-up',
+      'verifying-snapshot',
+      'post-backup',
+      'cleanup',
+   ] as const)
+      assert.equal(parseRunningBackups(backupsBody([{ ...backup, stage }]))?.[0].stage, stage);
+   assert.deepEqual(parseRunningBackups(backupsBody([])), []);
+   assert.equal(parseRunningBackups(backupsBody(null)), null);
+   assert.deepEqual(parseRunningBackups(queueBody([])), []);
+   // Bounds are inclusive.
+   const longest = { ...backup, backupId: 'b'.repeat(128), plan: { id: 'p'.repeat(128), name: 'n'.repeat(200) }, source: 's'.repeat(200) };
+   assert.deepEqual(parseRunningBackups(backupsBody([longest])), [longest]);
+   assert.equal(parseRunningBackups(backupsBody(Array.from({ length: 100 }, () => backup)))?.length, 100);
+});
+
+test('refuses backups in progress that do not match the contract', () => {
+   const refused: unknown[] = [
+      backupsBody('none'),
+      backupsBody({}),
+      backupsBody(Array.from({ length: 101 }, () => backup)),
+      backupsBody([null]),
+      backupsBody([{ ...backup, backupId: '' }]),
+      backupsBody([{ ...backup, backupId: 'b'.repeat(129) }]),
+      backupsBody([{ ...backup, plan: { id: '', name: 'Example' } }]),
+      backupsBody([{ ...backup, plan: { id: 'plan-03', name: 'Example\napp' } }]),
+      backupsBody([{ ...backup, plan: undefined }]),
+      backupsBody([{ ...backup, source: 's'.repeat(201) }]),
+      backupsBody([{ ...backup, source: 'app\u0000-01' }]),
+      backupsBody([{ ...backup, source: undefined }]),
+      backupsBody([{ ...backup, local: 'false' }]),
+      backupsBody([{ ...backup, state: 'paused' }]),
+      backupsBody([{ ...backup, stage: 'rm -rf /' }]),
+      backupsBody([{ ...backup, attempt: 0 }]),
+      backupsBody([{ ...backup, attempt: 1.5 }]),
+      backupsBody([{ ...backup, files: -1 }]),
+      backupsBody([{ ...backup, bytes: '10' }]),
+      backupsBody([{ ...backup, totalFiles: undefined }]),
+      backupsBody([{ ...backup, totalBytes: Number.POSITIVE_INFINITY }]),
+      backupsBody([{ ...backup, elapsedMs: -5 }]),
+   ];
+   for (const value of refused)
+      assert.throws(
+         () => parseRunningBackups(value),
+         (error: unknown) => error instanceof ServerActivityError && /could not be verified/.test(error.message),
+         JSON.stringify(value),
+      );
+});
+
+test('reads the backups in progress with server work in one request, and refuses the whole answer for one bad backup', async () => {
+   await withFetch(
+      () => Response.json({ success: true, result: { items: [paused], replication: null, backups: [backup] } }),
+      async (calls) => {
+         assert.deepEqual(await fetchActivityOverview(api), { items: [paused], replication: null, backups: [backup] });
+         assert.equal(calls.length, 1);
+      },
+   );
+   await withFetch(
+      () => Response.json({ success: true, result: { items: [paused], replication: [], backups: [{ ...backup, state: 'x' }] } }),
       async () => {
          await assert.rejects(fetchActivityOverview(api), /could not be verified/);
       },

@@ -111,6 +111,21 @@ export function mergeRemoteProgress(
 	};
 }
 
+/**
+ * The stage of a backup still in progress: the Agent's reported stage, a legacy
+ * lifecycle stage, or else `queued` or `backing-up` from its status.
+ */
+export function inProgressStage(
+	status: string | null | undefined,
+	stats: BackupProgressStats | null | undefined
+): string {
+	return (
+		stats?.backupStage ||
+		(stats?.lifecycleStage ? legacyStages[stats.lifecycleStage] : undefined) ||
+		(status === 'queued' ? 'queued' : 'backing-up')
+	);
+}
+
 /** Durable latest-state projection into the existing UI envelope; not a fabricated event history. */
 export function projectRemoteProgress(backup: Backup) {
 	const stats = backup.progressStats;
@@ -124,11 +139,7 @@ export function projectRemoteProgress(backup: Backup) {
 		status: backup.status,
 		startTime: (backup.started || backup.createdAt).toISOString(),
 		lastUpdate: (backup.updatedAt || backup.started || backup.createdAt).toISOString(),
-		backupStage: finished
-			? backup.status
-			: stats?.backupStage ||
-				(stats?.lifecycleStage ? legacyStages[stats.lifecycleStage] : undefined) ||
-				(backup.status === 'queued' ? 'queued' : 'backing-up'),
+		backupStage: finished ? backup.status : inProgressStage(backup.status, stats),
 		attempt: stats?.remoteAttempt || 1,
 		events: [
 			{

@@ -1,5 +1,6 @@
 import { reliableActive, type ReliableJob } from './reliableDownload';
-import type { ServerActivityKind } from './serverActivity';
+import { remoteStageLabel } from './remoteProgress';
+import { activityElapsed, type RunningBackup, type ServerActivityKind } from './serverActivity';
 
 /** How the Activity panel presents work: icons, status pills and which exports are current. */
 export type ActivityTone = 'running' | 'waiting' | 'ready' | 'attention' | 'failed' | 'muted';
@@ -51,6 +52,32 @@ export function activityPage<T>(items: T[], page: number, size = ACTIVITY_PAGE_S
    };
 }
 export type ActivityPage = Omit<ReturnType<typeof activityPage>, 'items'>;
+
+/** Binary units, as the server's activity texts use them. */
+export function activityBytes(value: number) {
+   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+   let amount = Number.isFinite(value) && value > 0 ? value : 0;
+   let unit = 0;
+   while (amount >= 1024 && unit < units.length - 1) {
+      amount /= 1024;
+      unit++;
+   }
+   return `${unit ? amount.toFixed(1) : amount} ${units[unit]}`;
+}
+
+/** What one backup in progress is doing, in words (docs/ACTIVITY_RUNNING_BACKUPS.md). */
+export function runningBackupText(backup: RunningBackup) {
+   const counters = backup.files || backup.bytes ? ` · ${backup.files.toLocaleString('en-US')} files · ${activityBytes(backup.bytes)} processed` : '';
+   return {
+      pill: backup.state === 'queued' ? 'Queued' : 'Running',
+      tone: (backup.state === 'queued' ? 'muted' : 'running') as ActivityTone,
+      meta: `${backup.local ? 'This server' : backup.source || 'Unknown source'} · backup ${backup.backupId} · ${activityElapsed(backup.elapsedMs)}`,
+      // A backup this server runs waits for its turn on the server, not for an Agent.
+      progress: `${backup.local && backup.stage === 'queued' ? 'Queued' : remoteStageLabel(backup.stage)}${counters}${
+         backup.attempt > 1 ? ` · attempt ${backup.attempt}` : ''
+      }`,
+   };
+}
 
 /** Newest first; current exports above the history the server keeps (at most 64, oldest removed first). */
 export function splitExports<T extends { job: ReliableJob }>(items: T[], now = Date.now()) {

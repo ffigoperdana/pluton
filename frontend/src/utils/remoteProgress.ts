@@ -16,6 +16,10 @@ const labels: Record<string, string> = {
    failed: 'Backup failed',
    cancelled: 'Backup cancelled',
 };
+/** The words for an Agent backup stage, as the plan page shows them. */
+export function remoteStageLabel(stage: string | undefined) {
+   return labels[stage || 'queued'] || 'Agent backup in progress';
+}
 export function remoteProgressView(data: { remote?: boolean; status?: string; backupStage?: string; attempt?: number } | null | undefined) {
    if (!data?.remote) return null;
    const terminal = ['completed', 'failed', 'cancelled'].includes(data.status || '');
