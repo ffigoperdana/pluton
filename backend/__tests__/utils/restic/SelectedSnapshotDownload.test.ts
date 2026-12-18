@@ -144,6 +144,58 @@ describe('bounded selected snapshot download', () => {
 		expect(names).toEqual(['srv/app/file.txt']);
 		expect(contents).toEqual(['hello']);
 	});
+	test('directory leaves out xattrs it cannot carry instead of breaking the started transfer', async () => {
+		// Restic writes the SELinux label as a raw, NUL-terminated PAX value.
+		const key = 'SCHILY.xattr.security.selinux';
+		const value = Buffer.from('system_u:object_r:container_file_t:s0\0');
+		const record = Buffer.concat([Buffer.from(` ${key}=`), value, Buffer.from('\n')]);
+		let length = record.length + 1;
+		while (String(length).length + record.length !== length)
+			length = String(length).length + record.length;
+		const payload = Buffer.concat([Buffer.from(String(length)), record]);
+		const header = require('tar-stream/headers').encode({
+			name: 'srv/app/PaxHeaders.0/file.txt',
+			type: 'pax-header',
+			size: payload.length,
+			mode: 0o644,
+			uid: 0,
+			gid: 0,
+			mtime: new Date('2026-01-01T00:00:00Z'),
+		});
+		const body = Buffer.concat([
+			header,
+			payload,
+			Buffer.alloc((512 - (payload.length % 512)) % 512),
+			await archive([{ path: '/srv/app/file.txt', body: 'hello' }]),
+		]);
+		const v = sink();
+		await streamSelectedSnapshot(
+			index(),
+			session(body),
+			binding,
+			'/srv/app',
+			v.output,
+			new AbortController().signal,
+			() => {}
+		);
+		const output = Buffer.concat(v.chunks);
+		expect(output.includes(key)).toBe(false);
+		const extract = tar.extract(),
+			contents: string[] = [];
+		const attributes: string[] = [];
+		extract.on('entry', (h, stream, next) => {
+			attributes.push(...Object.keys(h.pax || {}).filter(name => name.startsWith('SCHILY.')));
+			let data = '';
+			stream.on('data', b => (data += b));
+			stream.on('end', () => {
+				contents.push(data);
+				next();
+			});
+		});
+		await pipeline(Readable.from([output]), extract);
+		expect(contents).toEqual(['hello']);
+		expect(attributes).toEqual([]);
+	});
 	test.each(['foreign-path', 'missing-entry', 'truncated', 'unsafe-link', 'graph-escape'])(
 		'directory refuses %s without accepting a completed archive',
 		async failure => {

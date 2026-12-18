@@ -527,7 +527,7 @@ function ManagedViewer({
                      <p>{downloadSelection.path}</p>
                      <p>
                         {downloadSelection.isDirectory
-                           ? 'Only the selected directory contents are streamed as a TAR archive.'
+                           ? 'Only the selected directory contents are streamed as a TAR archive. Extended attributes it cannot carry exactly, such as binary values or SELinux labels, are left out.'
                            : 'Only the selected regular file is streamed in its original format.'}{' '}
                         Your browser reports transfer progress. This standard transfer does not support resume. Full-snapshot Reliable Download
                         remains available from the backup menu.

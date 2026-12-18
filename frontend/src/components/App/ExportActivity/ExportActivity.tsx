@@ -344,7 +344,8 @@ export default function ExportActivity() {
                      <Button text="Back to activities" icon="arrow-left" size="sm" variant="tertiary" onClick={() => setSelected(undefined)} />
                      {item.job.mode === 'regular-files' && (
                         <p role="note">
-                           Partial archive: symbolic links and special entries are excluded. This may not restore the complete application.
+                           Partial archive: symbolic links, special entries and extended attributes it cannot carry exactly are excluded. This
+                           may not restore the complete application.
                         </p>
                      )}
                      <ReliableDownload

@@ -84,7 +84,19 @@ hardlinks, sparse records and unknown extension keys. Allowed metadata is regene
 with `tar-stream`; raw extended headers never reach the recipient. Permissions,
 owner fields and standard timestamps are retained where representable; PAX prevents
 silent wide-owner, Unicode-owner or post-2038 truncation. Safe user xattrs and POSIX
-ACL metadata are allowlisted; privileged/unknown xattr namespaces are refused.
+ACL metadata are allowlisted.
+
+Restic 0.19.1 writes every xattr as a PAX `SCHILY.xattr.<name>` record holding the
+raw value bytes, so binary values, NUL-terminated values such as SELinux labels and
+privileged namespaces arrive in well-formed TAR. Only a `user.` xattr with a
+NUL-free UTF-8 value can be regenerated exactly; any other xattr record is classified
+before its value is decoded. A Full proof, and the Recovery Test and link-restore
+proofs that reuse it, refuse it as `extended-attribute-unsupported`, never as a
+malformed archive. `regular-files` and the one-pass Browse directory download leave
+it out: the Browse response is already streaming when the header is read, so a
+refusal could only break the transfer. A duplicate record is still refused,
+whether its attribute would be kept or left out. Omission never emits a privileged
+attribute, so a recipient cannot gain one, for example file capabilities.
 
 The production parser retains one 512-byte header, bounded extensions and stream
 buffers under backpressure. It never opens archive paths, extracts an archive, holds
@@ -113,7 +125,9 @@ empty directories, and excludes links and unsupported special types. It never
 dereferences an excluded target. Every emitted TAR record still has to match its
 indexed type. A mode-specific complete scan proves ordinary-file completeness;
 counts include entries Restic omits from TAR, such as FIFO. Unknown/malformed TAR
-metadata remains a refusal, not a filtering fallback.
+metadata remains a refusal, not a filtering fallback. Extended attributes the
+archive cannot carry exactly are the one exception: the mode leaves them out, and
+the panel says so.
 
 The deterministic authenticated JSONL manifest contains version/exact binding/mode,
 path-sorted included entries (canonical metadata, file SHA-256 or link text), and
@@ -128,7 +142,7 @@ and native browser TAR download. Switching modes cancels active old-mode work fi
 There is no fabricated percentage or transfer-completed claim. Existing themed
 tokens and focus/accessibility behavior are retained. The partial warning is:
 
-> This is a partial export. Symbolic links and special filesystem entries are excluded. It may not be sufficient to restore the application completely.
+> This is a partial export. Symbolic links and special filesystem entries are excluded, as are extended attributes with binary values or outside the user namespace, such as SELinux labels. It may not be sufficient to restore the application completely.
 
 There is no new Restore option, mode, button or location.
 
