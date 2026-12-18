@@ -315,6 +315,20 @@ describe('RestoreService', () => {
 				'A Restoration is already in progress for this Plan'
 			);
 		});
+
+		it('refuses to skip symbolic links outside staged recovery, before any restore work', async () => {
+			mockBackupStore.getById.mockResolvedValue(mockBackup);
+			const skipping = { ...restoreConfig, skipLinks: true } as any;
+			await expect(restoreService.dryRestoreBackup(backupId, skipping)).rejects.toMatchObject({
+				statusCode: 400,
+				message: 'Skipping symbolic links is available only for staged recovery.',
+			});
+			await expect(restoreService.restoreBackup(backupId, skipping)).rejects.toMatchObject({
+				statusCode: 400,
+			});
+			expect(mockRestoreStore.isRestoreRunning).not.toHaveBeenCalled();
+			expect(mockRestoreStrategy.getRestoreSnapshotStats).not.toHaveBeenCalled();
+		});
 	});
 
 	// ---------------------------

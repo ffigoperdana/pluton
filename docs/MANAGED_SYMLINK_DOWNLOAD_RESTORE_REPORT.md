@@ -90,13 +90,22 @@ Restic 0.19.1 writes every xattr as a PAX `SCHILY.xattr.<name>` record holding t
 raw value bytes, so binary values, NUL-terminated values such as SELinux labels and
 privileged namespaces arrive in well-formed TAR. Only a `user.` xattr with a
 NUL-free UTF-8 value can be regenerated exactly; any other xattr record is classified
-before its value is decoded. A Full proof, and the Recovery Test and link-restore
-proofs that reuse it, refuse it as `extended-attribute-unsupported`, never as a
-malformed archive. `regular-files` and the one-pass Browse directory download leave
-it out: the Browse response is already streaming when the header is read, so a
-refusal could only break the transfer. A duplicate record is still refused,
-whether its attribute would be kept or left out. Omission never emits a privileged
-attribute, so a recipient cannot gain one, for example file capabilities.
+before its value is decoded. A Full proof refuses it as
+`extended-attribute-unsupported`, never as a malformed archive. `regular-files` and
+the one-pass Browse directory download leave it out: the Browse response is already
+streaming when the header is read, so a refusal could only break the transfer. A
+duplicate record is still refused, whether its attribute would be kept or left out.
+Omission never emits a privileged attribute, so a recipient cannot gain one, for
+example file capabilities.
+
+Native Restic restores (staged restore, Recovery Test, replica stage) write
+extended attributes themselves and consult the proof only for regular-file SHA-256
+and link targets. They prepare or reuse the durable Full proof first. Only when that
+proof refuses an uncarried xattr do they verify the same stream with a private proof
+that leaves it out: a SQLite temporary database, capped like the proof sidecar,
+deleted on close or crash and never offered to Full Download, which keeps refusing.
+TAR structure, entry completeness, the link graph and per-file hashes are still
+verified exactly; any other refusal is final.
 
 The production parser retains one 512-byte header, bounded extensions and stream
 buffers under backpressure. It never opens archive paths, extracts an archive, holds
@@ -144,13 +153,15 @@ tokens and focus/accessibility behavior are retained. The partial warning is:
 
 > This is a partial export. Symbolic links and special filesystem entries are excluded, as are extended attributes with binary values or outside the user namespace, such as SELinux labels. It may not be sufficient to restore the application completely.
 
-There is no new Restore option, mode, button or location.
+Download adds no Restore option, mode, button or location. The one staged Restore
+option, skipping symbolic links, is described below.
 
 ## Restore and Recovery Test
 
 Both real Restic restore paths are tested independently of TAR download. If a
 selection contains links, the full supported snapshot link graph and content proof
-must pass before Restic writes into staging. Granular selection does not bypass an
+must pass before Restic writes into staging (with uncarried xattrs left out of a
+private proof, as described above). Granular selection does not bypass an
 unsafe wider snapshot proof. Existing include/exclude limits and literal matching
 remain. The workspace and empty isolated destination are checked again after
 preparation and immediately before restore.
@@ -163,6 +174,24 @@ regular files and bytes; directories and links are checked separately. Database
 artifact hashes, historical binding, import/security controls, cleanup and
 cancellation remain. An unreadable restored file/unsupported host condition fails
 verification; permissions are not silently widened as a workaround.
+
+### Skipping symbolic links (staged restore only)
+
+The staged preview reports how many links the selection holds and where the first
+100 are. Because a link with an absolute or escaping target fails the link proof,
+the operator can choose **Skip symbolic links (restore everything else)**
+(`skipLinks`). The preview is then generated again and the confirmation names the
+restore as partial. With `skipLinks`:
+
+- A full selection is restored with one exact Restic `--exclude` per link (at most
+  1,024; a link name with `*`, `?`, `[`, `]` or `\` is refused, never matched as a
+  pattern). A granular selection leaves the links out and includes the rest of their
+  directories individually, since Restic refuses `--include` with `--exclude`.
+- No link proof is prepared, because no link is written. Validation expects no
+  link at all: any link in staging fails the restore. Regular files are still
+  checked by size.
+- The flag is recorded in the restore's configuration. Recovery Test, replica
+  recovery and every non-staged restore refuse it.
 
 ## Executed validation
 

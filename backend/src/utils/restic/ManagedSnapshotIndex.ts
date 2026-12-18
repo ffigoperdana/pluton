@@ -213,6 +213,14 @@ export class ManagedSnapshotIndex implements Iterable<SnapShotFile> {
 			).map(row => [row.type, row.n])
 		);
 	}
+	/** Paths of one entry type in path order, bounded by `limit`. */
+	pathsOfType(type: string, limit: number): string[] {
+		return (
+			this.db
+				.prepare('SELECT path FROM nodes WHERE type=? ORDER BY path LIMIT ?')
+				.all(type, limit) as { path: string }[]
+		).map(row => row.path);
+	}
 	exportProof(binding: ManagedExportBinding, mode: ManagedExportMode) {
 		try {
 			if (!this.proofDb) {

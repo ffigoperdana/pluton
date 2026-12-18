@@ -14,6 +14,7 @@ import {
 } from '../../../src/utils/restic/ManagedTarExport';
 import { ManagedExportError } from '../../../src/utils/restic/ManagedExportPolicy';
 import { MANAGED_EXPORT_LIMITS } from '../../../src/utils/restic/ManagedExportPolicy';
+import { prepareManagedRestoreProof } from '../../../src/utils/restic/ManagedRestoreProof';
 import type { ManagedSnapshotNode } from '../../../src/utils/restic/ManagedSftpRepositorySession';
 
 const binding = {
@@ -675,6 +676,118 @@ describe('bounded managed TAR verification, canonical export and exact proof', (
 					new AbortController().signal
 				)
 			).rejects.toMatchObject({ reason: 'tar-extension-unsupported' });
+		});
+	});
+
+	describe('restore validation proof', () => {
+		const withLink = [...files, { path: '/srv/example-app/file', type: 'symlink', size: 0 }];
+		const selinux = paxBytes(
+			'SCHILY.xattr.security.selinux',
+			Buffer.from('system_u:object_r:container_file_t:s0\0')
+		);
+		const hash = crypto.createHash('sha256').update(body).digest('hex');
+		async function linkedXattrArchive(records: Buffer, linkname = 'data.txt') {
+			return Buffer.concat([
+				(await resticXattrArchive(records)).subarray(0, -1024),
+				rawEntry('symlink', Buffer.alloc(0), 'srv/example-app/file', linkname),
+				Buffer.alloc(1024),
+			]);
+		}
+		function counted(bytes: Buffer) {
+			const reader = session(bytes, 11);
+			const archive = reader.archive;
+			reader.calls = 0;
+			reader.archive = (...args: any[]) => {
+				reader.calls++;
+				return archive(...args);
+			};
+			return reader;
+		}
+		it('uses a private proof only for uncarried xattrs; Full stays refused', async () => {
+			const bytes = await linkedXattrArchive(Buffer.concat([kept, selinux]));
+			await use(withLink, async index => {
+				const reader = counted(bytes);
+				const durable = index.exportProof(binding, 'full');
+				const proof = await prepareManagedRestoreProof(
+					index,
+					reader,
+					durable,
+					new AbortController().signal
+				);
+				expect(reader.calls).toBe(2);
+				expect(proof.get('/srv/example-app/file')).toMatchObject({
+					type: 'symlink',
+					linkTarget: 'data.txt',
+				});
+				expect(proof.get('/srv/example-app/data.txt')?.sha256).toBe(hash);
+				// The private proof never becomes a Full export authorization.
+				expect(durable.summary).toBeUndefined();
+				await expect(
+					prepareManagedExport(
+						index,
+						session(bytes),
+						index.exportProof(binding, 'full'),
+						new AbortController().signal
+					)
+				).rejects.toMatchObject({ reason: 'extended-attribute-unsupported' });
+				proof.close();
+				expect(() => proof.get('/srv/example-app/file')).toThrow();
+			});
+		});
+		it('reuses the durable Full proof when every attribute is carried', async () => {
+			const bytes = await linkedXattrArchive(kept);
+			await use(withLink, async index => {
+				const reader = counted(bytes);
+				const durable = index.exportProof(binding, 'full');
+				const proof = await prepareManagedRestoreProof(
+					index,
+					reader,
+					durable,
+					new AbortController().signal
+				);
+				expect(reader.calls).toBe(1);
+				expect(durable.summary).toBeDefined();
+				expect(proof.get('/srv/example-app/file')).toMatchObject({ linkTarget: 'data.txt' });
+				proof.close();
+				expect(durable.get('/srv/example-app/data.txt')?.sha256).toBe(hash);
+				await prepareManagedRestoreProof(
+					index,
+					reader,
+					index.exportProof(binding, 'full'),
+					new AbortController().signal
+				);
+				expect(reader.calls).toBe(1);
+			});
+		});
+		it('never falls back for any other refusal', async () => {
+			const bytes = await linkedXattrArchive(paxBytes('GNU.sparse.map', Buffer.from('0,100')));
+			await use(withLink, async index => {
+				const reader = counted(bytes);
+				await expect(
+					prepareManagedRestoreProof(
+						index,
+						reader,
+						index.exportProof(binding, 'full'),
+						new AbortController().signal
+					)
+				).rejects.toMatchObject({ reason: 'tar-extension-unsupported' });
+				expect(reader.calls).toBe(1);
+			});
+		});
+		it('the private proof still refuses an unsafe link target', async () => {
+			const bytes = await linkedXattrArchive(selinux, '/outside-fixture/target');
+			await use(withLink, async index => {
+				const reader = counted(bytes);
+				await expect(
+					prepareManagedRestoreProof(
+						index,
+						reader,
+						index.exportProof(binding, 'full'),
+						new AbortController().signal
+					)
+				).rejects.toMatchObject({ reason: 'unsafe-link-target' });
+				expect(reader.calls).toBe(2);
+			});
 		});
 	});
 });

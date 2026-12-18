@@ -13,6 +13,7 @@ type RestorePayload = {
 	storageId?: string;
 	replicationId?: string;
 	fromStorage?: boolean;
+	skipLinks?: boolean;
 };
 
 export class RestoreController {
@@ -135,6 +136,7 @@ export class RestoreController {
 					storageId: restorePayload.storageId || undefined,
 					replicationId: restorePayload.replicationId || undefined,
 					fromStorage: restorePayload.fromStorage || false,
+					...(restorePayload.skipLinks === true ? { skipLinks: true } : {}),
 				},
 				restorePayload.planId
 			);
@@ -172,6 +174,7 @@ export class RestoreController {
 					storageId: restorePayload.storageId || undefined,
 					replicationId: restorePayload.replicationId || undefined,
 					fromStorage: restorePayload.fromStorage || false,
+					...(restorePayload.skipLinks === true ? { skipLinks: true } : {}),
 				},
 				restorePayload.planId
 			);

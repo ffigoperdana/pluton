@@ -4,6 +4,7 @@ import Icon from '../../common/Icon/Icon';
 import { useRestoreBackup } from '../../../services/restores';
 import classes from './RestoreWizard.module.scss';
 import { RestoredItemsStats, RestoreSettings } from '../../../@types/restores';
+import { stagedRestoreSummary, type StagedRestoreCounts } from '../../../utils/restoreSelection';
 
 interface RestoreConfirmStepProps {
    backupId: string;
@@ -14,6 +15,8 @@ interface RestoreConfirmStepProps {
    stagingOnly?: boolean;
    snapshotsStats: { total_files: number; total_bytes: number };
    selectionCounts?: { files: number; directories: number; entries: number; totalEntries: number; otherEntries?: number };
+   /** Server-validated counts of a staged preview; the browser has no inventory to count. */
+   stagedCounts?: StagedRestoreCounts;
    goBack: () => void;
    close: () => void;
 }
@@ -25,6 +28,7 @@ const RestoreConfirmStep = ({
    stats,
    snapshotsStats,
    selectionCounts,
+   stagedCounts,
    method,
    stagingOnly = false,
    goBack,
@@ -48,6 +52,8 @@ const RestoreConfirmStep = ({
             deleteOption: settings.delete,
             storageId: settings.storageId,
             replicationId: settings.replicationId,
+            // Exactly what the staged preview validated.
+            skipLinks: stagingOnly && settings.skipLinks === true,
          },
          {
             onSuccess: (data: any, variables) => {
@@ -71,7 +77,9 @@ const RestoreConfirmStep = ({
             {!restoreMutation.isSuccess && (
                <div className={classes.restoreConfirm}>
                   <p>
-                     {selectionCounts ? (
+                     {stagedCounts ? (
+                        <strong>{stagedRestoreSummary(stagedCounts, restoreStats?.total_bytes ?? 0)}</strong>
+                     ) : selectionCounts ? (
                         <strong>
                            {selectionCounts.files.toLocaleString('en-US')} files + {selectionCounts.directories.toLocaleString('en-US')} directories
                            selected ({selectionCounts.entries.toLocaleString('en-US')} entries; snapshot total:{' '}
@@ -100,6 +108,11 @@ const RestoreConfirmStep = ({
                      </strong>
                      . Are you sure you want to proceed with the Restore?
                   </p>
+                  {stagingOnly && !!stagedCounts?.skippedLinks && (
+                     <p role="note">
+                        Partial restore: the {stagedCounts.skippedLinks.toLocaleString('en-US')} symbolic links shown in the preview are left out.
+                     </p>
+                  )}
                   <button
                      className={`${classes.restoreButton} ${restoreMutation.isPending ? classes.restoreDisabled : ''}`}
                      onClick={() => restoreBackup()}

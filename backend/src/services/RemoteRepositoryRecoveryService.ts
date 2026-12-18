@@ -60,6 +60,10 @@ import {
 import type { RecoveryStage } from '../types/recoveryTests';
 import { ManagedDownloadPreparation } from './ManagedDownloadPreparation';
 import { prepareManagedExport, streamManagedExport } from '../utils/restic/ManagedTarExport';
+import {
+	prepareManagedRestoreProof,
+	type ManagedRestoreProof,
+} from '../utils/restic/ManagedRestoreProof';
 import type { ArchiveActivity } from '../utils/restic/ManagedSftpRepositorySession';
 import type { ExportPerformance } from '../utils/managedExport/ExportPerformance';
 import {
@@ -139,9 +143,16 @@ export type RecoveryContext = {
 type Selection = {
 	files: ManagedSnapshotIndex | SnapShotFile[];
 	includes: string[];
+	/** Exact link paths a full restore leaves out (`skipLinks`); never with `includes`. */
+	excludes: string[];
+	/** Symbolic links in the selection, in path order (bounded), and how many were left out. */
+	links: { paths: string[]; count: number; skipped: number };
 	full: boolean;
 	stats: RestoreStats;
 };
+/** Restic is passed one --exclude per skipped link; patterns are never accepted. */
+const MAX_SKIPPED_LINKS = 1024;
+const LISTED_LINKS = 100;
 
 export type ManagedArchiveDownload = {
 	fileName: string;
@@ -688,6 +699,7 @@ export class RemoteRepositoryRecoveryService implements BackupPriorityParticipan
 		this.validateConfig(config);
 		if (config.target)
 			throw new AppError(400, 'Replica recovery uses an isolated internal target.');
+		if (config.skipLinks) throw new AppError(400, 'Replica recovery restores every entry.');
 		const context = await this.context(binding.backupId, binding.planId);
 		if (context.repositoryId !== binding.repositoryId || context.snapshotId !== binding.snapshotId)
 			throw new RecoveryTestError('snapshot-validation', 'snapshot-binding-mismatch');
@@ -712,40 +724,46 @@ export class RemoteRepositoryRecoveryService implements BackupPriorityParticipan
 				const disk = await fs.statfs(target);
 				if (disk.bavail * disk.bsize < selection.stats.total_bytes + 512 * 1024 ** 2)
 					throw new RecoveryTestError('staged-restore', 'insufficient-space');
-				const proof = index.exportProof(this.exportBinding(context), 'full');
-				await this.sessions.withSession(
-					context.access,
-					async session => {
-						await this.verifySnapshot(context, session);
-						await this.assertCurrentContext(context);
-						stage('integrity-preparation', 'awaiting-archive-output');
-						await prepareManagedExport(index, session, proof, signal, activity =>
-							stage('integrity-preparation', activity)
-						);
-						await empty();
-						checkRecoveryCancellation(signal);
-						stage('staged-restore');
-						await session.restore(context.snapshotId, selection.includes, target);
-						await assertWorkspace();
-						stage('filesystem-validation');
-						const measured = await validateRestoredFiles(selection.files, target, signal, proof);
-						const backup = await this.backups.getById(context.backupId);
-						const artifacts = recoveryArtifacts(backup?.completionStats?.lifecycle);
-						const selected = (value: string) =>
-							selection.files instanceof ManagedSnapshotIndex
-								? selection.files.get(value)
-								: selection.files.find(file => file.path === value);
-						for (const artifact of artifacts)
-							if (selected(artifact.path)) await validateRecoveryArtifact(artifact, target, signal);
-						stage('final-verification');
-						await this.verifySnapshot(context, session);
-						await this.assertCurrentContext(context);
-						checkRecoveryCancellation(signal);
-						return measured;
-					},
-					signal,
-					{ restoreTimeoutMs: 60 * 60_000 }
-				);
+				const durable = index.exportProof(this.exportBinding(context), 'full');
+				let proof: ManagedRestoreProof | undefined;
+				try {
+					await this.sessions.withSession(
+						context.access,
+						async session => {
+							await this.verifySnapshot(context, session);
+							await this.assertCurrentContext(context);
+							stage('integrity-preparation', 'awaiting-archive-output');
+							proof = await prepareManagedRestoreProof(index, session, durable, signal, activity =>
+								stage('integrity-preparation', activity)
+							);
+							await empty();
+							checkRecoveryCancellation(signal);
+							stage('staged-restore');
+							await session.restore(context.snapshotId, selection.includes, target);
+							await assertWorkspace();
+							stage('filesystem-validation');
+							const measured = await validateRestoredFiles(selection.files, target, signal, proof);
+							const backup = await this.backups.getById(context.backupId);
+							const artifacts = recoveryArtifacts(backup?.completionStats?.lifecycle);
+							const selected = (value: string) =>
+								selection.files instanceof ManagedSnapshotIndex
+									? selection.files.get(value)
+									: selection.files.find(file => file.path === value);
+							for (const artifact of artifacts)
+								if (selected(artifact.path))
+									await validateRecoveryArtifact(artifact, target, signal);
+							stage('final-verification');
+							await this.verifySnapshot(context, session);
+							await this.assertCurrentContext(context);
+							checkRecoveryCancellation(signal);
+							return measured;
+						},
+						signal,
+						{ restoreTimeoutMs: 60 * 60_000 }
+					);
+				} finally {
+					(proof as ManagedRestoreProof | undefined)?.close();
+				}
 				return { stats: selection.stats, integrity: 'sha256-readback-and-restic-restore' as const };
 			},
 			signal,
@@ -822,20 +840,29 @@ export class RemoteRepositoryRecoveryService implements BackupPriorityParticipan
 						stage('staged-restore');
 						checkRecoveryCancellation(signal);
 						const linkProof = listed.typeCounts().symlink
-							? listed.exportProof(this.exportBinding(context), 'full')
+							? await prepareManagedRestoreProof(
+									listed,
+									session,
+									listed.exportProof(this.exportBinding(context), 'full'),
+									signal
+								)
 							: undefined;
-						if (linkProof) await prepareManagedExport(listed, session, linkProof, signal);
-						await assertWorkspace();
-						if (
-							!(await fs.lstat(target)).isDirectory() ||
-							(await fs.lstat(target)).isSymbolicLink() ||
-							(await fs.readdir(target)).length
-						)
-							throw new RecoveryTestError('staged-restore', 'unsafe-workspace');
-						await session.restore(context.snapshotId, [], target);
-						await assertWorkspace();
-						stage('filesystem-validation');
-						const measured = await validateRestoredFiles(listed, target, signal, linkProof);
+						let measured: Awaited<ReturnType<typeof validateRestoredFiles>>;
+						try {
+							await assertWorkspace();
+							if (
+								!(await fs.lstat(target)).isDirectory() ||
+								(await fs.lstat(target)).isSymbolicLink() ||
+								(await fs.readdir(target)).length
+							)
+								throw new RecoveryTestError('staged-restore', 'unsafe-workspace');
+							await session.restore(context.snapshotId, [], target);
+							await assertWorkspace();
+							stage('filesystem-validation');
+							measured = await validateRestoredFiles(listed, target, signal, linkProof);
+						} finally {
+							linkProof?.close();
+						}
 						await this.verifySnapshot(context, session); // exact binding remains valid, not latest
 						const current = await this.context(binding.backupId, binding.planId);
 						if (
@@ -1507,10 +1534,28 @@ export class RemoteRepositoryRecoveryService implements BackupPriorityParticipan
 		const context = await this.context(backupId, planId);
 		return this.withIndex(context, async index => {
 			const selection = this.select(index, config);
+			const byType: Record<string, number> = {};
+			if (selection.files instanceof ManagedSnapshotIndex) {
+				Object.assign(byType, selection.files.typeCounts());
+				if (selection.links.skipped) delete byType.symlink;
+			} else for (const file of selection.files) byType[file.type] = (byType[file.type] || 0) + 1;
 			return {
 				stats: selection.stats,
+				// The staged wizard never loads the inventory; these are its only counts.
+				// Directories include the ancestors a granular restore materializes.
+				counts: {
+					full: selection.full,
+					files: byType.file || 0,
+					directories: byType.dir || 0,
+					links: byType.symlink || 0,
+					entries: Object.values(byType).reduce((sum, n) => sum + n, 0),
+					totalEntries: index.count,
+					// Where the selection's links are (first 100), whether restored or skipped.
+					skippedLinks: selection.links.skipped,
+					linkPaths: selection.links.paths,
+				},
 				// Preview totals describe the complete selection; the display is bounded.
-				files: Array.from(this.previewFiles(selection.files), file => ({
+				files: Array.from(this.previewFiles(selection.files, !!selection.links.skipped), file => ({
 					...file,
 					action: 'restored',
 				})),
@@ -1568,6 +1613,7 @@ export class RemoteRepositoryRecoveryService implements BackupPriorityParticipan
 					includes: config.includes || [],
 					excludes: config.excludes || [],
 					delete: false,
+					...(selection.links.skipped ? { skipLinks: true } : {}),
 					stagingOnly: true,
 					snapshotId: context.snapshotId,
 				},
@@ -1859,9 +1905,10 @@ export class RemoteRepositoryRecoveryService implements BackupPriorityParticipan
 			signal
 		);
 	}
-	private *previewFiles(files: Iterable<SnapShotFile>) {
+	private *previewFiles(files: Iterable<SnapShotFile>, skipLinks = false) {
 		let count = 0;
 		for (const file of files) {
+			if (skipLinks && file.type === 'symlink') continue;
 			if (++count > SNAPSHOT_INDEX_LIMITS.compatibilityEntries) return;
 			yield file;
 		}
@@ -1880,6 +1927,8 @@ export class RemoteRepositoryRecoveryService implements BackupPriorityParticipan
 				'Remote recovery is staging-only, without overwrite, deletion or alternate storage.'
 			);
 		}
+		if (config.skipLinks !== undefined && typeof config.skipLinks !== 'boolean')
+			throw new AppError(400, 'Invalid snapshot selection.');
 		if (config.target !== undefined && config.target !== '') {
 			const relative = normalizeLegacySnapshotPath(config.target, false);
 			if (relative.includes(':'))
@@ -1904,21 +1953,53 @@ export class RemoteRepositoryRecoveryService implements BackupPriorityParticipan
 		for (const selected of [...includes, ...excludes]) {
 			if (!index.get(selected)) throw new AppError(404, 'Selected snapshot path was not found.');
 		}
+		const skipLinks = config.skipLinks === true;
 		const full = !includes.length && !excludes.length;
 		if (full) {
 			index.assertExportEntries('full', true);
 			if (!index.count) throw new AppError(400, 'No entries were selected for staged recovery.');
-			return { files: index, includes: [], full: true, stats: index.stats };
+			const count = index.typeCounts().symlink || 0;
+			const paths = index.pathsOfType('symlink', skipLinks ? MAX_SKIPPED_LINKS + 1 : LISTED_LINKS);
+			if (skipLinks && count > MAX_SKIPPED_LINKS)
+				throw new AppError(
+					400,
+					`At most ${MAX_SKIPPED_LINKS.toLocaleString('en-US')} symbolic links can be skipped. Include directories without them instead.`
+				);
+			// Each skipped link becomes one exact Restic --exclude; never a pattern.
+			if (skipLinks && paths.some(file => /[*?[\]\\]/.test(file)))
+				throw new AppError(
+					400,
+					'A symbolic link name contains pattern characters and cannot be skipped exactly. Include directories without it instead.'
+				);
+			return {
+				files: index,
+				includes: [],
+				excludes: skipLinks ? paths : [],
+				links: { paths: paths.slice(0, LISTED_LINKS), count, skipped: skipLinks ? count : 0 },
+				full: true,
+				stats: index.stats,
+			};
 		}
 		const contains = (selection: string, file: string) =>
 			selection === file || file.startsWith(`${selection}/`);
 		const chosen = new Map<string, SnapShotFile>();
+		const links = { paths: [] as string[], count: 0, skipped: 0 };
 		let regularCount = 0;
 		for (const file of index) {
 			if (
 				(!includes.length || includes.some(include => contains(include, file.path))) &&
 				!excludes.some(exclude => contains(exclude, file.path))
 			) {
+				if (file.type === 'symlink') {
+					links.count++;
+					if (links.paths.length < LISTED_LINKS) links.paths.push(file.path);
+					// A skipped link leaves its directory incomplete, so the directory's
+					// other entries are included individually below.
+					if (skipLinks) {
+						links.skipped++;
+						continue;
+					}
+				}
 				chosen.set(file.path, file);
 				if (file.type === 'file') regularCount++;
 				if (regularCount > 1024 || chosen.size > 8192)
@@ -1985,6 +2066,8 @@ export class RemoteRepositoryRecoveryService implements BackupPriorityParticipan
 		return {
 			files: selected,
 			includes: full ? [] : selectedIncludes,
+			excludes: [],
+			links,
 			full,
 			stats: {
 				total_files: regularFiles.length,
@@ -2042,13 +2125,16 @@ export class RemoteRepositoryRecoveryService implements BackupPriorityParticipan
 		index: ManagedSnapshotIndex
 	) {
 		let stage = 'repository-read';
-		const linkProof = (
-			selection.files instanceof ManagedSnapshotIndex
+		// Skipped links are never written, so they need no link proof.
+		const skippedLinks = selection.links.skipped > 0;
+		const durableLinkProof =
+			!skippedLinks &&
+			(selection.files instanceof ManagedSnapshotIndex
 				? !!index.typeCounts().symlink
-				: selection.files.some(file => file.type === 'symlink')
-		)
-			? index.exportProof(this.exportBinding(context), 'full')
-			: undefined;
+				: selection.files.some(file => file.type === 'symlink'))
+				? index.exportProof(this.exportBinding(context), 'full')
+				: undefined;
+		let linkProof: ManagedRestoreProof | undefined;
 		try {
 			await this.sessions.withSession(
 				context.access,
@@ -2065,7 +2151,8 @@ export class RemoteRepositoryRecoveryService implements BackupPriorityParticipan
 					)
 						throw new AppError(400, 'Invalid staging destination.');
 					stage = 'staged-restore';
-					if (linkProof) await prepareManagedExport(index, session, linkProof, signal);
+					if (durableLinkProof)
+						linkProof = await prepareManagedRestoreProof(index, session, durableLinkProof, signal);
 					await this.assertWorkspace(id, workspace);
 					const before = await fs.lstat(target);
 					if (
@@ -2075,7 +2162,9 @@ export class RemoteRepositoryRecoveryService implements BackupPriorityParticipan
 						!isPathWithin(await fs.realpath(workspace), await fs.realpath(target))
 					)
 						throw new AppError(400, 'Staging destination must remain empty and isolated.');
-					return session.restore(context.snapshotId, selection.includes, target);
+					return selection.excludes.length
+						? session.restore(context.snapshotId, selection.includes, target, selection.excludes)
+						: session.restore(context.snapshotId, selection.includes, target);
 				},
 				signal
 			);
@@ -2083,7 +2172,13 @@ export class RemoteRepositoryRecoveryService implements BackupPriorityParticipan
 			stage = 'staged-file-validation';
 			// Restic 0.19.1 files_restored counts directory nodes too. Measure the
 			// selected regular files actually written, not that mixed node count.
-			const measured = await validateRestoredFiles(selection.files, target, signal, linkProof);
+			const measured = await validateRestoredFiles(
+				selection.files,
+				target,
+				signal,
+				linkProof,
+				skippedLinks
+			);
 			if (signal.aborted) throw new ManagedRepositoryAccessError('cancelled');
 			stage = 'result-persistence';
 			const stats = {
@@ -2102,7 +2197,7 @@ export class RemoteRepositoryRecoveryService implements BackupPriorityParticipan
 						(selection.files instanceof ManagedSnapshotIndex
 							? selection.files.count
 							: selection.files.length) > SNAPSHOT_INDEX_LIMITS.compatibilityEntries,
-					restoredPaths: Array.from(this.previewFiles(selection.files), file => ({
+					restoredPaths: Array.from(this.previewFiles(selection.files, skippedLinks), file => ({
 						path: file.path,
 						size: file.size,
 						isDirectory: file.isDirectory,
@@ -2135,6 +2230,8 @@ export class RemoteRepositoryRecoveryService implements BackupPriorityParticipan
 				inProgress: false,
 				errorMsg: `Internal staged restore failed (${code}).`,
 			});
+		} finally {
+			(linkProof as ManagedRestoreProof | undefined)?.close();
 		}
 	}
 }

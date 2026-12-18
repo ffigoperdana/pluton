@@ -226,6 +226,38 @@
    color: var(--error-text-color);
 }
 
+.linkNotice {
+   margin: 0 0 12px;
+   padding: 12px 14px;
+   border: 1px solid var(--line-color);
+   border-radius: 6px;
+   background: var(--background-color);
+   font-size: 0.8rem;
+   p {
+      margin: 0 0 8px;
+   }
+   details {
+      margin: 0 0 8px;
+      ul {
+         max-height: 140px;
+         overflow-y: auto;
+         margin: 6px 0 0;
+         padding-left: 18px;
+      }
+   }
+   label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 600;
+      cursor: pointer;
+   }
+   [role='note'] {
+      margin: 8px 0 0;
+      color: var(--content-text-color-light);
+   }
+}
+
 .footer {
    display: flex;
    align-items: center;
@@ -235,9 +267,17 @@
    border-top: 1px solid var(--line-color);
    gap: 10px;
    .backButton {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      border: 1px solid var(--line-color);
+      border-radius: 6px;
+      font-size: 0.75rem;
+      padding: 11px 16px;
       color: var(--content-text-color-light);
       &:hover {
          color: var(--content-text-color);
+         border-color: var(--content-text-color-light);
       }
    }
    .footerRight {

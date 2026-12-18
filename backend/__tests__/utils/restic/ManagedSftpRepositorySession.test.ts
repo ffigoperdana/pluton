@@ -458,6 +458,42 @@ describe('ManagedSftpRepositorySession credential/operation boundary', () => {
 			expect.arrayContaining(['init', 'backup', 'forget', 'prune', 'unlock', 'repair', '--delete'])
 		);
 	});
+	it('leaves exact paths out of a full restore and never combines include with exclude', async () => {
+		responses.push({
+			stdout: JSON.stringify({ message_type: 'summary', files_restored: 1, bytes_restored: 7 }),
+		});
+		const skipped = ['/srv/example-app/public/storage', '/srv/example-app/link with space'];
+		await new ManagedSftpRepositorySession().withSession(access, async session => {
+			await expect(
+				session.restore(id, [], path.resolve('synthetic-staging'), skipped)
+			).resolves.toEqual({ files_restored: 1, bytes_restored: 7 });
+			// Restic refuses both together; the session refuses before running it.
+			await expect(
+				session.restore(
+					id,
+					['/srv/example-app/index.txt'],
+					path.resolve('synthetic-staging'),
+					skipped
+				)
+			).rejects.toMatchObject({ statusCode: 400 });
+		});
+		const restores = (spawn as jest.Mock).mock.calls.filter(call => call[1].includes('restore'));
+		expect(restores).toHaveLength(1);
+		const args: string[] = restores[0][1];
+		expect(args.slice(args.indexOf('restore'))).toEqual([
+			'restore',
+			id,
+			'--target',
+			path.resolve('synthetic-staging'),
+			'--overwrite',
+			'never',
+			'--exclude',
+			skipped[0],
+			'--exclude',
+			skipped[1],
+		]);
+		expect(args).not.toContain('--include');
+	});
 	it('compares only two full exact identities with bounded metadata and mandatory no-lock flags', async () => {
 		const previous = 'b'.repeat(64),
 			records: any[] = [];

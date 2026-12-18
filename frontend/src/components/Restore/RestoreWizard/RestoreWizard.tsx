@@ -10,7 +10,7 @@ import { RestoredFileItem, RestoredItemsStats, RestoreFileItem, RestoreSettings 
 import { useGetSnapshotFiles } from '../../../services/backups';
 import RestoreFileSelectorStep from './RestoreFileSelectorStep';
 import { Backup, Plan } from '../../..';
-import { restoreSelectionSummary } from '../../../utils/restoreSelection';
+import { restoreSelectionSummary, type StagedRestoreCounts } from '../../../utils/restoreSelection';
 import ManagedSnapshotViewer from '../../Plan/SnapshotViewer/ManagedSnapshotViewer';
 import AgentHostRestoreConfirm from '../AgentHostRestore/AgentHostRestoreConfirm';
 import { useAgentHostRestoreOptions } from '../../../services/restores';
@@ -49,7 +49,12 @@ const RestoreWizard = ({
       delete: false,
       storageId: undefined,
    });
-   const [restorePreview, setRestorePreview] = useState<{ stats: RestoredItemsStats | null; files: RestoredFileItem[]; truncated?: boolean }>({
+   const [restorePreview, setRestorePreview] = useState<{
+      stats: RestoredItemsStats | null;
+      files: RestoredFileItem[];
+      truncated?: boolean;
+      counts?: StagedRestoreCounts;
+   }>({
       stats: null,
       files: [],
    });
@@ -170,8 +175,19 @@ const RestoreWizard = ({
                      />
                   </div>
                   <div className={classes.footer}>
-                     <button onClick={() => setStep(1)}>Back</button>
-                     <button onClick={() => setStep(agentHost ? 4 : 3)}>{agentHost ? 'Next: Review Restore on Agent Host' : 'Next: Preview Restore'}</button>
+                     <div className={classes.footerLeft}>
+                        <button type="button" className={classes.backButton} onClick={() => setStep(1)}>
+                           <Icon type="arrow-left" size={14} /> Back
+                        </button>
+                     </div>
+                     <div className={classes.footerRight}>
+                        <button type="button" onClick={() => close()}>
+                           Cancel
+                        </button>
+                        <button type="button" onClick={() => setStep(agentHost ? 4 : 3)}>
+                           {agentHost ? 'Next: Review Restore on Agent Host' : 'Next: Preview Restore'} <Icon type="arrow-right" size={14} />
+                        </button>
+                     </div>
                   </div>
                </div>
             )}
@@ -198,6 +214,7 @@ const RestoreWizard = ({
                   settings={restoreSettings}
                   preview={restorePreview}
                   updatePreview={(preview) => setRestorePreview(preview)}
+                  updateSettings={stagingOnly ? (settings) => setRestoreSettings(settings) : undefined}
                   goBack={() => step > 0 && setStep(step - 1)}
                   goNext={() => setStep(4)}
                   close={close}
@@ -219,8 +236,16 @@ const RestoreWizard = ({
                      />
                   </div>
                   <div className={classes.footer}>
-                     <button onClick={() => setStep(2)}>Back</button>
-                     <button onClick={close}>Close</button>
+                     <div className={classes.footerLeft}>
+                        <button type="button" className={classes.backButton} onClick={() => setStep(2)}>
+                           <Icon type="arrow-left" size={14} /> Back
+                        </button>
+                     </div>
+                     <div className={classes.footerRight}>
+                        <button type="button" onClick={close}>
+                           Close
+                        </button>
+                     </div>
                   </div>
                </div>
             )}
@@ -231,10 +256,17 @@ const RestoreWizard = ({
                   planId={planId}
                   settings={restoreSettings}
                   stats={restorePreview.stats}
-                  selectionCounts={restoreSelectionSummary(files, {
-                     includes: new Set(restoreSettings.includes),
-                     excludes: new Set(restoreSettings.excludes),
-                  })}
+                  // Staged restores never load the inventory (`files` is empty), so
+                  // only the server-validated preview can be counted.
+                  selectionCounts={
+                     stagingOnly
+                        ? undefined
+                        : restoreSelectionSummary(files, {
+                             includes: new Set(restoreSettings.includes),
+                             excludes: new Set(restoreSettings.excludes),
+                          })
+                  }
+                  stagedCounts={stagingOnly ? restorePreview.counts : undefined}
                   snapshotsStats={snapShotsStats}
                   method="backup"
                   goBack={() => step > 0 && setStep(step - 1)}

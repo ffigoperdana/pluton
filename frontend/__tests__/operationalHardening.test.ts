@@ -4,9 +4,11 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import {
    encodeRestoreSelection,
+   includeState,
    selectedRestorePaths,
    restoreSelectionState,
    restoreSelectionSummary,
+   stagedRestoreSummary,
    toggleRestoreSelection,
 } from '../src/utils/restoreSelection.ts';
 import { remoteProgressView } from '../src/utils/remoteProgress.ts';
@@ -149,4 +151,48 @@ test('confirmation actually renders unambiguous counts; staged-only never-overwr
    assert.match(html, /3 files \+ 3 directories selected \(6 entries; snapshot total: 6 entries\)/);
    assert.match(html, /new internal server staging workspace/);
    assert.ok(!html.includes('3/6 files'));
+});
+test('staged confirmation shows the server-validated preview counts, never the empty browser inventory', async () => {
+   const Confirm = await compile('components/Restore/RestoreWizard/RestoreConfirmStep.tsx');
+   const render = (stagedCounts: any) =>
+      renderToStaticMarkup(
+         React.createElement(Confirm, {
+            backupId: 'backup-01',
+            planId: 'plan-01',
+            settings: { type: 'original', path: '', overwrite: 'never', includes: [], excludes: [], delete: false },
+            snapshotsStats: { total_files: 0, total_bytes: 0 },
+            stats: { total_files: 300, files_restored: 300, total_bytes: 3 * 1024 ** 3, bytes_restored: 3 * 1024 ** 3 },
+            stagedCounts,
+            method: 'backup',
+            stagingOnly: true,
+            goBack: () => {},
+            close: () => {},
+         }),
+      );
+   const full = render({ full: true, files: 300, directories: 86, links: 6, entries: 392, totalEntries: 392 });
+   assert.match(full, /Entire snapshot: 300 files \+ 86 directories \+ 6 symbolic links \(392 of 392 snapshot entries, 3\.00 GB\)/);
+   assert.ok(!full.includes('0 files + 0 directories'));
+   assert.ok(!full.includes('Partial restore'));
+   // Skipped links are named as a partial restore, never counted as restored.
+   const skipped = render({ full: true, files: 300, directories: 86, links: 0, entries: 386, totalEntries: 392, skippedLinks: 6 });
+   assert.match(skipped, /Entire snapshot: 300 files \+ 86 directories \(386 of 392 snapshot entries, 3\.00 GB; 6 symbolic links skipped\)/);
+   assert.match(skipped, /Partial restore: the 6 symbolic links shown in the preview are left out/);
+   // Without counts (an older server) the validated file total is still shown, never zero.
+   assert.match(render(undefined), /300 files in the validated selection/);
+});
+test('staged summary and include state describe the actual selection', () => {
+   assert.equal(
+      stagedRestoreSummary({ full: false, files: 1200, directories: 3, links: 0, entries: 1203, totalEntries: 5000 }, 5 * 1024 ** 2),
+      'Selection: 1,200 files + 3 directories (1,203 of 5,000 snapshot entries, 5.00 MB)',
+   );
+   assert.equal(
+      stagedRestoreSummary({ full: true, files: 2, directories: 1, links: 1, entries: 4, totalEntries: 4 }, 12),
+      'Entire snapshot: 2 files + 1 directories + 1 symbolic links (4 of 4 snapshot entries, 12.00 B)',
+   );
+   const includes = ['/srv/app'];
+   assert.equal(includeState(includes, '/srv/app'), 'included');
+   assert.equal(includeState(includes, '/srv/app/nested/b'), 'parent');
+   assert.equal(includeState(includes, '/srv/app-other'), 'none');
+   assert.equal(includeState(['/'], '/srv'), 'parent');
+   assert.equal(includeState([], '/srv/app'), 'none');
 });

@@ -310,6 +310,36 @@
             background: var(--surface-hover);
          }
       }
+      // Restore selection: labelled buttons with a visible border and state.
+      .selectAction {
+         height: 26px;
+         padding: 0 10px;
+         border: 1px solid var(--line-color);
+         border-radius: 5px;
+         background: var(--content-background-color);
+         color: var(--content-text-color);
+         font-size: 0.72rem;
+         font-weight: 500;
+         white-space: nowrap;
+         &:hover:not(:disabled) {
+            border-color: var(--primary-color);
+            color: var(--primary-color);
+            background: var(--primary-color-light);
+         }
+         &:disabled {
+            opacity: 0.65;
+         }
+         &[aria-pressed='true'] {
+            border-color: var(--primary-color);
+            background: var(--primary-color);
+            color: var(--primary-text-color);
+         }
+      }
+      .selectActionExclude[aria-pressed='true'] {
+         border-color: var(--error-text-color);
+         background: var(--error-bg-color);
+         color: var(--error-text-color);
+      }
    }
 
    &:last-child {

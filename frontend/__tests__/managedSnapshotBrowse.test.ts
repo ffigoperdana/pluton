@@ -333,9 +333,51 @@ test('wizard selection retains exact paths across pages and can return to comple
       await ui.click('second.txt');
       assert.deepEqual(ui.selection()?.includes, ['/first.txt', '/second.txt']);
       assert.equal(ui.restores.length, 0);
-      await ui.click('Recover entire snapshot');
+      await ui.click('Clear selection (restore entire snapshot)');
       assert.deepEqual(ui.selection(), { includes: [], excludes: [] });
       assert(ui.client.getQueryCache().getAll().length <= 1);
+   } finally {
+      await ui.close();
+   }
+});
+
+test('wizard lists every included path, marks what an included folder covers, and removes one path', async () => {
+   const ui = await mount(async (input: any) => {
+      const url = new URL(input);
+      const directory = url.searchParams.get('path') || '';
+      const files =
+         directory === '/srv' && url.searchParams.get('directoriesOnly') !== 'true'
+            ? [{ name: 'report.txt', path: '/srv/report.txt', isDirectory: false, type: 'file', size: 7, modifiedAt: '2026-01-01' }]
+            : directory
+              ? []
+              : [{ name: 'srv', path: '/srv', isDirectory: true, type: 'dir', size: 0, modifiedAt: '2026-01-01' }];
+      return Response.json({
+         success: true,
+         result: { status: 'ready', files, entries: 3, total: files.length, offset: 0, limit: 200, nextOffset: null, snapshotId: 'a'.repeat(64) },
+      });
+   }, true);
+   const text = () => ui.dom.window.document.body.textContent!;
+   const listed = (label: string) => ui.dom.window.document.querySelector(`[aria-label="${label}"]`)?.textContent || '';
+   try {
+      assert.match(text(), /Restoring the entire snapshot/);
+      await ui.click('Include');
+      assert.deepEqual(ui.selection(), { includes: ['/srv'], excludes: [] });
+      assert.match(text(), /Restoring 1 included path/);
+      assert.equal(ui.findButton('✓ Included')?.getAttribute('aria-pressed'), 'true');
+      assert.match(listed('Included paths'), /\/srv/);
+      await ui.click('srv');
+      await ui.waitFor(() => ui.findButton('Included via parent'), 'a row covered by its included folder');
+      assert.equal(ui.findButton('Included via parent')!.disabled, true);
+      // The included folder stays visible in the bar from inside another directory.
+      assert.match(listed('Included paths'), /\/srv/);
+      await ui.click('Exclude');
+      assert.deepEqual(ui.selection(), { includes: ['/srv'], excludes: ['/srv/report.txt'] });
+      assert.match(listed('Excluded paths'), /\/srv\/report\.txt/);
+      await ui.click('Remove');
+      assert.deepEqual(ui.selection(), { includes: [], excludes: ['/srv/report.txt'] });
+      await ui.click('Clear selection (restore entire snapshot)');
+      assert.deepEqual(ui.selection(), { includes: [], excludes: [] });
+      assert.match(text(), /Restoring the entire snapshot/);
    } finally {
       await ui.close();
    }

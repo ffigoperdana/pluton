@@ -18,6 +18,8 @@ import SnapshotBrowserToolbar from '../../common/SnapshotBrowser/SnapshotBrowser
 import SnapshotBrowserFileList from '../../common/SnapshotBrowser/SnapshotBrowserFileList';
 import SnapshotViewerFile from './SnapshotViewerFile';
 import ManagedSnapshotDirectories from './ManagedSnapshotDirectories';
+import RestoreSelectionBar from './RestoreSelectionBar';
+import { includeState } from '../../../utils/restoreSelection';
 import type { SnapshotViewerProps } from './SnapshotViewer';
 import classes from '../../common/SnapshotBrowser/SnapshotBrowser.module.scss';
 import reviewClasses from './SnapshotReview.module.scss';
@@ -231,7 +233,12 @@ function ManagedViewer({
          ? [{ isGoUp: true as const, path: '..', name: '..', isDirectory: true as const }, ...page.files]
          : page.files
       : [];
-   const gridColumns = comparison ? 'minmax(180px,1fr) 120px 100px 110px 120px' : '1fr 120px minmax(100px, auto) 120px';
+   // Restore selection rows carry two labelled buttons (Include, Exclude).
+   const gridColumns = comparison
+      ? 'minmax(180px,1fr) 120px 100px 110px 120px'
+      : selection
+        ? '1fr 120px minmax(100px, auto) 230px'
+        : '1fr 120px minmax(100px, auto) 120px';
    const toggleSelection = (file: FileItem, exclude = false) => {
       if (!selection) return;
       const field = exclude ? selection.excludes : selection.includes;
@@ -381,19 +388,7 @@ function ManagedViewer({
                )}
             </div>
          )}
-         {selection && (
-            <div style={{ padding: 12 }}>
-               <button onClick={() => selection.onChange([], [])}>Recover entire snapshot</button>{' '}
-               <span>
-                  {selection.includes.length ? `${selection.includes.length} included paths` : 'Entire snapshot selected'} •{' '}
-                  {selection.excludes.length} exclusions
-               </span>
-               <p>
-                  Include files or directories to recover a selection. Exclusions apply within that selection. The preview validates the complete
-                  selection.
-               </p>
-            </div>
-         )}
+         {selection && <RestoreSelectionBar includes={selection.includes} excludes={selection.excludes} onChange={selection.onChange} />}
          <div className={`${classes.browserContent} ${classes.managedContent} ${showFolders ? classes.showFolders : ''}`}>
             {treeReady && (
                <ManagedSnapshotDirectories key={backup.id} backupId={backup.id} selectedFolder={directory} onDirectoryClick={openDirectory} />
@@ -474,16 +469,32 @@ function ManagedViewer({
                               historical={change === 'deleted' && comparisonReady}
                               renderFileActions={
                                  selection
-                                    ? (file) => (
-                                         <>
-                                            <button onClick={() => toggleSelection(file)}>
-                                               {selection.includes.includes(file.path) ? 'Included' : 'Include'}
-                                            </button>
-                                            <button onClick={() => toggleSelection(file, true)}>
-                                               {selection.excludes.includes(file.path) ? 'Excluded' : 'Exclude'}
-                                            </button>
-                                         </>
-                                      )
+                                    ? (file) => {
+                                         const state = includeState(selection.includes, file.path);
+                                         const excluded = selection.excludes.includes(file.path);
+                                         return (
+                                            <>
+                                               <button
+                                                  type="button"
+                                                  className={classes.selectAction}
+                                                  aria-pressed={state === 'included'}
+                                                  disabled={state === 'parent'}
+                                                  title={state === 'parent' ? 'A parent directory is included, so this is restored too.' : undefined}
+                                                  onClick={() => toggleSelection(file)}
+                                               >
+                                                  {state === 'included' ? '✓ Included' : state === 'parent' ? 'Included via parent' : 'Include'}
+                                               </button>
+                                               <button
+                                                  type="button"
+                                                  className={`${classes.selectAction} ${classes.selectActionExclude}`}
+                                                  aria-pressed={excluded}
+                                                  onClick={() => toggleSelection(file, true)}
+                                               >
+                                                  {excluded ? '✓ Excluded' : 'Exclude'}
+                                               </button>
+                                            </>
+                                         );
+                                      }
                                     : (file) => (
                                          <button
                                             type="button"

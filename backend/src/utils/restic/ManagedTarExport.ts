@@ -541,12 +541,15 @@ async function runManagedExport(
 	}
 }
 
+/** `attributes` is only for a private proof that is never offered as an export;
+ * a durable proof keeps the policy of its mode. */
 export async function prepareManagedExport(
 	index: ArchiveIndex,
 	session: ManagedRepositorySession,
 	proof: ManagedExportProof,
 	signal: AbortSignal,
-	onActivity?: ArchiveActivityObserver
+	onActivity?: ArchiveActivityObserver,
+	attributes?: ExtendedAttributePolicy
 ) {
 	if (proof.summary) return proof.summary;
 	return runManagedExport(
@@ -561,7 +564,8 @@ export async function prepareManagedExport(
 		signal,
 		false,
 		undefined,
-		onActivity
+		onActivity,
+		attributes
 	);
 }
 
