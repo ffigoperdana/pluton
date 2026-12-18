@@ -73,6 +73,8 @@ export class RestoreService {
 		if (remote?.method === 'backup' && RemoteBackupService.isRemoteFilesystemPlan(remote)) {
 			return this.requireRecovery().preview(backupId, restoreConfig, expectedPlanId);
 		}
+		if (restoreConfig.skipLinks)
+			throw new AppError(400, 'Skipping symbolic links is available only for staged recovery.');
 		try {
 			const backup = await this.backupStore.getById(backupId);
 			if (!backup) {
@@ -143,6 +145,8 @@ export class RestoreService {
 		if (remote?.method === 'backup' && RemoteBackupService.isRemoteFilesystemPlan(remote)) {
 			return this.requireRecovery().restore(backupId, restoreConfig, expectedPlanId);
 		}
+		if (restoreConfig.skipLinks)
+			throw new AppError(400, 'Skipping symbolic links is available only for staged recovery.');
 		try {
 			const backup = await this.backupStore.getById(backupId);
 			if (!backup) {

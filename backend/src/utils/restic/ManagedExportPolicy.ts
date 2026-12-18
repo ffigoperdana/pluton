@@ -34,6 +34,7 @@ export type ManagedExportFailure =
 	| 'symlink-graph-limit'
 	| 'tar-invalid'
 	| 'tar-extension-unsupported'
+	| 'extended-attribute-unsupported'
 	| 'tar-metadata-limit'
 	| 'archive-incomplete'
 	| 'archive-entry-mismatch'
@@ -50,6 +51,8 @@ const messages: Record<ManagedExportFailure, string> = {
 	'symlink-graph-limit': 'The symbolic-link graph exceeds the supported bounded validation limits.',
 	'tar-invalid': 'The snapshot archive is malformed or truncated. No complete export was verified.',
 	'tar-extension-unsupported': 'The archive uses unsupported or ambiguous TAR extension metadata.',
+	'extended-attribute-unsupported':
+		'Full Download refuses extended attributes it cannot carry exactly: binary values and namespaces other than user, such as SELinux labels. Download Regular Files Only leaves those attributes out.',
 	'tar-metadata-limit': 'Archive metadata exceeds the bounded validation limits.',
 	'archive-incomplete':
 		'The archive does not contain every entry required by the selected export mode.',

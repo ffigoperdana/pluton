@@ -92,6 +92,7 @@ export async function restoreBackup({
    storageId,
    replicationId,
    fromStorage,
+   skipLinks,
 }: {
    backupId: string;
    planId: string;
@@ -103,13 +104,26 @@ export async function restoreBackup({
    storageId?: string;
    replicationId?: string;
    fromStorage?: boolean;
+   skipLinks?: boolean;
 }) {
    const header = new Headers({ 'Content-Type': 'application/json', Accept: 'application/json' });
    const res = await fetch(`${API_URL}/restores/action/restore`, {
       method: 'POST',
       credentials: 'include',
       headers: header,
-      body: JSON.stringify({ backupId, planId, target, overwrite, includes, excludes, delete: deleteOption, storageId, replicationId, fromStorage }),
+      body: JSON.stringify({
+         backupId,
+         planId,
+         target,
+         overwrite,
+         includes,
+         excludes,
+         delete: deleteOption,
+         storageId,
+         replicationId,
+         fromStorage,
+         ...(skipLinks ? { skipLinks: true } : {}),
+      }),
    });
    const data = await res.json();
    if (!data.success) {
@@ -140,6 +154,7 @@ export async function getDryRestoreStats({
    deleteOption,
    storageId,
    replicationId,
+   skipLinks,
 }: {
    backupId: string;
    planId: string;
@@ -150,13 +165,25 @@ export async function getDryRestoreStats({
    deleteOption?: boolean;
    storageId?: string;
    replicationId?: string;
+   skipLinks?: boolean;
 }) {
    const header = new Headers({ 'Content-Type': 'application/json', Accept: 'application/json' });
    const res = await fetch(`${API_URL}/restores/action/dryrestore`, {
       method: 'POST',
       credentials: 'include',
       headers: header,
-      body: JSON.stringify({ backupId, planId, target, overwrite, includes, excludes, delete: deleteOption, storageId, replicationId }),
+      body: JSON.stringify({
+         backupId,
+         planId,
+         target,
+         overwrite,
+         includes,
+         excludes,
+         delete: deleteOption,
+         storageId,
+         replicationId,
+         ...(skipLinks ? { skipLinks: true } : {}),
+      }),
    });
    const data = await res.json();
    if (!data.success) {

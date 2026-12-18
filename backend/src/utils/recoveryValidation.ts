@@ -28,7 +28,9 @@ export async function validateRestoredFiles(
 	files: SnapShotFile[] | ManagedSnapshotIndex,
 	target: string,
 	signal: AbortSignal,
-	verified?: Pick<ManagedExportProof, 'get'>
+	verified?: Pick<ManagedExportProof, 'get'>,
+	/** The restore left every link out: none may exist, and none is expected. */
+	skippedLinks = false
 ) {
 	const root = await fs.lstat(target);
 	if (!root.isDirectory() || root.isSymbolicLink())
@@ -49,9 +51,11 @@ export async function validateRestoredFiles(
 	const expectedDirectories = indexed
 		? files.typeCounts().dir || 0
 		: files.filter(file => file.type === 'dir').length;
-	const expectedLinks = indexed
-		? files.typeCounts().symlink || 0
-		: files.filter(file => file.type === 'symlink').length;
+	const expectedLinks = skippedLinks
+		? 0
+		: indexed
+			? files.typeCounts().symlink || 0
+			: files.filter(file => file.type === 'symlink').length;
 	let count = 0,
 		bytes = 0;
 	let directories = 0;

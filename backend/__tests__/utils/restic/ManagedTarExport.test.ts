@@ -14,6 +14,7 @@ import {
 } from '../../../src/utils/restic/ManagedTarExport';
 import { ManagedExportError } from '../../../src/utils/restic/ManagedExportPolicy';
 import { MANAGED_EXPORT_LIMITS } from '../../../src/utils/restic/ManagedExportPolicy';
+import { prepareManagedRestoreProof } from '../../../src/utils/restic/ManagedRestoreProof';
 import type { ManagedSnapshotNode } from '../../../src/utils/restic/ManagedSftpRepositorySession';
 
 const binding = {
@@ -117,6 +118,43 @@ function pax(key: string, value: string) {
 		length = measured;
 	}
 }
+/** One PAX record holding raw bytes, as Restic writes an xattr value. */
+function paxBytes(key: string | Buffer, value: Buffer) {
+	const record = Buffer.concat([Buffer.from(' '), Buffer.from(key), Buffer.from('='), value, Buffer.from('\n')]);
+	let length = record.length + 1;
+	while (String(length).length + record.length !== length) length = String(length).length + record.length;
+	return Buffer.concat([Buffer.from(String(length)), record]);
+}
+/** The layout `restic dump --archive tar` 0.19.1 produces for a file with xattrs. */
+async function resticXattrArchive(records: Buffer) {
+	return Buffer.concat([
+		(await archive(files.filter(file => file.type === 'dir'))).subarray(0, -1024),
+		rawEntry('pax-header', records, 'srv/example-app/PaxHeaders.0/data.txt'),
+		rawEntry('file', body),
+		Buffer.alloc(1024),
+	]);
+}
+const kept = paxBytes('SCHILY.xattr.user.note', Buffer.from('kept'));
+const uncarried: [string, Buffer, Buffer][] = [
+	['binary user value', Buffer.from('SCHILY.xattr.user.blob'), Buffer.from([0xff, 0xfe, 0x00, 0x01])],
+	['NUL-terminated user value', Buffer.from('SCHILY.xattr.user.label'), Buffer.from('plain text\0')],
+	[
+		'SELinux label',
+		Buffer.from('SCHILY.xattr.security.selinux'),
+		Buffer.from('system_u:object_r:container_file_t:s0\0'),
+	],
+	[
+		'file capability',
+		Buffer.from('SCHILY.xattr.security.capability'),
+		Buffer.from([1, 0, 0, 2, 0, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+	],
+	['trusted text value', Buffer.from('SCHILY.xattr.trusted.overlay.opaque'), Buffer.from('y')],
+	[
+		'non-UTF-8 user name',
+		Buffer.concat([Buffer.from('SCHILY.xattr.user.'), Buffer.from([0xff])]),
+		Buffer.from('text'),
+	],
+];
 describe('bounded managed TAR verification, canonical export and exact proof', () => {
 	let scratch: string, cache: ManagedSnapshotIndexCache;
 	beforeEach(async () => {
@@ -551,6 +589,205 @@ describe('bounded managed TAR verification, canonical export and exact proof', (
 			expect(captured.pax.uid).toBe('4294967294');
 			expect(captured.pax.uname).toBe('owner-雪');
 			expect(captured.pax.mtime).toBe('2208988800.123456789');
+		});
+	});
+	for (const [label, key, value] of uncarried)
+		it(`Full refuses a Restic ${label} xattr as unsupported, not malformed; Regular Files Only leaves it out`, async () => {
+			const bytes = await resticXattrArchive(Buffer.concat([kept, paxBytes(key, value)]));
+			await use(files, async index => {
+				const full = index.exportProof(binding, 'full');
+				await expect(
+					prepareManagedExport(index, session(bytes), full, new AbortController().signal)
+				).rejects.toMatchObject({ reason: 'extended-attribute-unsupported' });
+				expect(full.summary).toBeUndefined();
+
+				const partial = index.exportProof(binding, 'regular-files');
+				const prepared = await prepareManagedExport(
+					index,
+					session(bytes, 7),
+					partial,
+					new AbortController().signal
+				);
+				expect(prepared.includedEntries).toBe(files.length);
+				const entry = partial.get('/srv/example-app/data.txt');
+				expect(entry.sha256).toBe(crypto.createHash('sha256').update(body).digest('hex'));
+				expect(JSON.parse(entry.metadata).pax).toEqual({ 'SCHILY.xattr.user.note': 'kept' });
+
+				// Transfer re-verifies against the same proof and emits only the carried attribute.
+				const chunks: Buffer[] = [];
+				await expect(
+					streamManagedExport(
+						index,
+						session(bytes, 1),
+						partial,
+						new Writable({
+							write(chunk, _encoding, done) {
+								chunks.push(chunk);
+								done();
+							},
+						}),
+						new AbortController().signal
+					)
+				).resolves.toEqual(prepared);
+				const output = Buffer.concat(chunks);
+				expect(output.includes(key)).toBe(false);
+				const extract = tar.extract();
+				let captured: any;
+				extract.on('entry', (header, stream, next) => {
+					if (header.type === 'file') captured = header;
+					stream.on('end', next);
+					stream.resume();
+				});
+				await new Promise<void>((resolve, reject) => {
+					extract.on('finish', resolve).on('error', reject);
+					extract.end(output);
+				});
+				// tar-stream also writes `path` into any PAX header it emits.
+				expect(captured.pax['SCHILY.xattr.user.note']).toBe('kept');
+				expect(Object.keys(captured.pax).filter(name => name.startsWith('SCHILY.'))).toEqual([
+					'SCHILY.xattr.user.note',
+				]);
+				// A partial proof never authorizes the Full mode.
+				expect(index.exportProof(binding, 'full').summary).toBeUndefined();
+			});
+		});
+	it('refuses a repeated xattr record even when Regular Files Only would leave it out', async () => {
+		const selinux = paxBytes(
+			'SCHILY.xattr.security.selinux',
+			Buffer.from('system_u:object_r:container_file_t:s0\0')
+		);
+		const bytes = await resticXattrArchive(Buffer.concat([selinux, selinux]));
+		await use(files, async index => {
+			const partial = index.exportProof(binding, 'regular-files');
+			await expect(
+				prepareManagedExport(index, session(bytes), partial, new AbortController().signal)
+			).rejects.toMatchObject({ reason: 'tar-invalid' });
+			expect(partial.summary).toBeUndefined();
+		});
+	});
+	it('still refuses unknown non-xattr PAX keys in Regular Files Only', async () => {
+		const bytes = await resticXattrArchive(paxBytes('GNU.sparse.map', Buffer.from('0,100')));
+		await use(files, async index => {
+			await expect(
+				prepareManagedExport(
+					index,
+					session(bytes),
+					index.exportProof(binding, 'regular-files'),
+					new AbortController().signal
+				)
+			).rejects.toMatchObject({ reason: 'tar-extension-unsupported' });
+		});
+	});
+
+	describe('restore validation proof', () => {
+		const withLink = [...files, { path: '/srv/example-app/file', type: 'symlink', size: 0 }];
+		const selinux = paxBytes(
+			'SCHILY.xattr.security.selinux',
+			Buffer.from('system_u:object_r:container_file_t:s0\0')
+		);
+		const hash = crypto.createHash('sha256').update(body).digest('hex');
+		async function linkedXattrArchive(records: Buffer, linkname = 'data.txt') {
+			return Buffer.concat([
+				(await resticXattrArchive(records)).subarray(0, -1024),
+				rawEntry('symlink', Buffer.alloc(0), 'srv/example-app/file', linkname),
+				Buffer.alloc(1024),
+			]);
+		}
+		function counted(bytes: Buffer) {
+			const reader = session(bytes, 11);
+			const archive = reader.archive;
+			reader.calls = 0;
+			reader.archive = (...args: any[]) => {
+				reader.calls++;
+				return archive(...args);
+			};
+			return reader;
+		}
+		it('uses a private proof only for uncarried xattrs; Full stays refused', async () => {
+			const bytes = await linkedXattrArchive(Buffer.concat([kept, selinux]));
+			await use(withLink, async index => {
+				const reader = counted(bytes);
+				const durable = index.exportProof(binding, 'full');
+				const proof = await prepareManagedRestoreProof(
+					index,
+					reader,
+					durable,
+					new AbortController().signal
+				);
+				expect(reader.calls).toBe(2);
+				expect(proof.get('/srv/example-app/file')).toMatchObject({
+					type: 'symlink',
+					linkTarget: 'data.txt',
+				});
+				expect(proof.get('/srv/example-app/data.txt')?.sha256).toBe(hash);
+				// The private proof never becomes a Full export authorization.
+				expect(durable.summary).toBeUndefined();
+				await expect(
+					prepareManagedExport(
+						index,
+						session(bytes),
+						index.exportProof(binding, 'full'),
+						new AbortController().signal
+					)
+				).rejects.toMatchObject({ reason: 'extended-attribute-unsupported' });
+				proof.close();
+				expect(() => proof.get('/srv/example-app/file')).toThrow();
+			});
+		});
+		it('reuses the durable Full proof when every attribute is carried', async () => {
+			const bytes = await linkedXattrArchive(kept);
+			await use(withLink, async index => {
+				const reader = counted(bytes);
+				const durable = index.exportProof(binding, 'full');
+				const proof = await prepareManagedRestoreProof(
+					index,
+					reader,
+					durable,
+					new AbortController().signal
+				);
+				expect(reader.calls).toBe(1);
+				expect(durable.summary).toBeDefined();
+				expect(proof.get('/srv/example-app/file')).toMatchObject({ linkTarget: 'data.txt' });
+				proof.close();
+				expect(durable.get('/srv/example-app/data.txt')?.sha256).toBe(hash);
+				await prepareManagedRestoreProof(
+					index,
+					reader,
+					index.exportProof(binding, 'full'),
+					new AbortController().signal
+				);
+				expect(reader.calls).toBe(1);
+			});
+		});
+		it('never falls back for any other refusal', async () => {
+			const bytes = await linkedXattrArchive(paxBytes('GNU.sparse.map', Buffer.from('0,100')));
+			await use(withLink, async index => {
+				const reader = counted(bytes);
+				await expect(
+					prepareManagedRestoreProof(
+						index,
+						reader,
+						index.exportProof(binding, 'full'),
+						new AbortController().signal
+					)
+				).rejects.toMatchObject({ reason: 'tar-extension-unsupported' });
+				expect(reader.calls).toBe(1);
+			});
+		});
+		it('the private proof still refuses an unsafe link target', async () => {
+			const bytes = await linkedXattrArchive(selinux, '/outside-fixture/target');
+			await use(withLink, async index => {
+				const reader = counted(bytes);
+				await expect(
+					prepareManagedRestoreProof(
+						index,
+						reader,
+						index.exportProof(binding, 'full'),
+						new AbortController().signal
+					)
+				).rejects.toMatchObject({ reason: 'unsafe-link-target' });
+				expect(reader.calls).toBe(2);
+			});
 		});
 	});
 });

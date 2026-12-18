@@ -584,6 +584,71 @@ describe('Phase 4 remote managed repository recovery', () => {
 	async function finish(id: string) {
 		await (service as any).jobs.get(id)?.done;
 	}
+	const posixIt = process.platform === 'win32' ? it.skip : it;
+	const encodeHeader = require('tar-stream/headers').encode;
+	function tarEntry(name: string, type: string, payload = Buffer.alloc(0), linkname = '') {
+		const header = encodeHeader({
+			name,
+			type,
+			size: payload.length,
+			mode: 0o644,
+			uid: 0,
+			gid: 0,
+			mtime: new Date('2026-01-01T00:00:00Z'),
+			linkname,
+		});
+		return Buffer.concat([header, payload, Buffer.alloc((512 - (payload.length % 512)) % 512)]);
+	}
+	/** One PAX record holding raw bytes, as Restic 0.19.1 writes an xattr value. */
+	function paxRecord(key: string, value: Buffer) {
+		const record = Buffer.concat([Buffer.from(` ${key}=`), value, Buffer.from('\n')]);
+		let length = record.length + 1;
+		while (String(length).length + record.length !== length)
+			length = String(length).length + record.length;
+		return Buffer.concat([Buffer.from(String(length)), record]);
+	}
+	/** A snapshot with a relative link and an SELinux label (NUL-terminated), which
+	 * no archive can carry exactly; `restore` writes the link to `linkTarget`. */
+	function labelledSnapshotWithLink(linkTarget = 'index.txt') {
+		const link = {
+			...nodes[2],
+			path: '/srv/example-app/link',
+			name: 'link',
+			type: 'symlink',
+			size: 0,
+		};
+		const listed = [...nodes, link];
+		session.files.mockResolvedValue(listed as any);
+		const label = paxRecord(
+			'SCHILY.xattr.security.selinux',
+			Buffer.from('system_u:object_r:container_file_t:s0\0')
+		);
+		session.archive.mockImplementation(async (_id, destination) => {
+			const parts: Buffer[] = [];
+			for (const file of listed) {
+				if (file.path === '/srv/example-app/index.txt')
+					parts.push(tarEntry('srv/example-app/PaxHeaders.0/index.txt', 'pax-header', label));
+				parts.push(
+					tarEntry(
+						file.path.slice(1),
+						file.type === 'dir' ? 'directory' : file.type,
+						Buffer.alloc(file.type === 'file' ? file.size : 0),
+						file.type === 'symlink' ? 'index.txt' : ''
+					)
+				);
+			}
+			parts.push(Buffer.alloc(1024));
+			await new Promise<void>((resolve, reject) =>
+				destination.write(Buffer.concat(parts), error => (error ? reject(error) : resolve()))
+			);
+		});
+		const restoreFiles = session.restore.getMockImplementation()!;
+		session.restore.mockImplementation(async (id, includes, target) => {
+			const result = await restoreFiles(id, includes, target);
+			await fs.symlink(linkTarget, path.join(target, 'srv/example-app/link'));
+			return result;
+		});
+	}
 	it('admits and deduplicates a slow job, polls without SFTP, and survives the creating client disconnect', async () => {
 		let release!: () => void;
 		const original = session.streamFiles.getMockImplementation()!;
@@ -1051,6 +1116,23 @@ describe('Phase 4 remote managed repository recovery', () => {
 				})
 			);
 		});
+		posixIt(
+			'Recovery Test verifies a snapshot whose extended attributes no archive carries',
+			async () => {
+				backup.sourceConfig = { includes: ['/srv/example-app'] };
+				labelledSnapshotWithLink();
+				await expect(
+					service.testRestore(
+						binding(),
+						await workspace(),
+						new AbortController().signal,
+						jest.fn(),
+						jest.fn()
+					)
+				).resolves.toMatchObject({ files: 2, bytes: 12, sourceTrees: 1 });
+				expect(session.archive).toHaveBeenCalledTimes(2);
+			}
+		);
 		it('canonical completion metadata binds a source alias to the exact archived tree; no historical alias guessing', async () => {
 			backup.sourceConfig = { includes: ['/var/www/example-link'] };
 			await expect(
@@ -1631,6 +1713,192 @@ describe('Phase 4 remote managed repository recovery', () => {
 		expect(stores.restores.create).not.toHaveBeenCalled();
 		expect(session.restore).not.toHaveBeenCalled();
 		await expect(fs.stat(staging)).rejects.toMatchObject({ code: 'ENOENT' });
+	});
+	it('previews exact entry counts by type, since the staged wizard never loads the inventory', async () => {
+		session.files.mockResolvedValue([
+			...nodes,
+			{ ...nodes[2], path: '/srv/example-app/link', name: 'link', type: 'symlink', size: 0 },
+		] as any);
+		if (process.platform !== 'win32')
+			await expect(service.preview('backup-01', config, 'plan-01')).resolves.toMatchObject({
+				stats: { files_restored: 2, bytes_restored: 12 },
+				counts: { full: true, files: 2, directories: 3, links: 1, entries: 6, totalEntries: 6 },
+			});
+		// A granular selection counts the ancestors the restore materializes as directories.
+		await expect(
+			service.preview('backup-01', { ...config, includes: ['/srv/example-app/nested'] }, 'plan-01')
+		).resolves.toMatchObject({
+			stats: { files_restored: 1, bytes_restored: 5 },
+			counts: { full: false, files: 1, directories: 3, links: 0, entries: 4, totalEntries: 6 },
+		});
+		expect(stores.restores.create).not.toHaveBeenCalled();
+	});
+	posixIt(
+		'stages a snapshot whose extended attributes no archive carries, still verifying links and hashes',
+		async () => {
+			labelledSnapshotWithLink();
+			const id = await service.restore('backup-01', config, 'plan-01');
+			await finish(id);
+			expect(rows.get(id)).toMatchObject({ status: 'completed', inProgress: false });
+			expect(rows.get(id).taskStats).toMatchObject({ files_restored: 2, bytes_restored: 12 });
+			expect(await fs.readlink(path.join(rows.get(id).config.target, 'srv/example-app/link'))).toBe(
+				'index.txt'
+			);
+			// The durable Full proof refused the label; a private proof verified the restore.
+			expect(session.archive).toHaveBeenCalledTimes(2);
+			// Full Download is unchanged: it still refuses rather than reuse the private proof.
+			await expect(prepareReady('backup-01')).rejects.toMatchObject({
+				reason: 'extended-attribute-unsupported',
+			});
+		}
+	);
+	posixIt('the private proof still fails a staged restore whose link target differs', async () => {
+		labelledSnapshotWithLink('nested/data.txt');
+		const id = await service.restore('backup-01', config, 'plan-01');
+		await finish(id);
+		expect(rows.get(id)).toMatchObject({ status: 'failed', inProgress: false });
+		await expect(fs.stat(path.join(staging, `restore-${id}`))).rejects.toMatchObject({
+			code: 'ENOENT',
+		});
+	});
+	describe('skipping symbolic links in a staged restore', () => {
+		const linkPath = '/srv/example-app/link';
+		const linkNode = (pathname: string) => ({
+			...nodes[2],
+			path: pathname,
+			name: path.posix.basename(pathname),
+			type: 'symlink',
+			size: 0,
+		});
+		/** Restic writes the link, absolute target included, unless it is excluded;
+		 * `ignoreExclude` simulates a restore that wrote it anyway. */
+		function snapshotWithLink(linkTarget = '/var/www/html/storage', ignoreExclude = false) {
+			session.files.mockResolvedValue([...nodes, linkNode(linkPath)] as any);
+			const restoreFiles = session.restore.getMockImplementation()!;
+			session.restore.mockImplementation(async (id, includes, target, excludes = []) => {
+				const result = await restoreFiles(id, includes, target);
+				const selected =
+					!includes.length ||
+					includes.some(include => linkPath === include || linkPath.startsWith(`${include}/`));
+				if (selected && (ignoreExclude || !excludes.includes(linkPath)))
+					await fs.symlink(linkTarget, path.join(target, linkPath.slice(1)));
+				return result;
+			});
+		}
+		posixIt('the preview names where links are and what skipping them leaves out', async () => {
+			snapshotWithLink();
+			await expect(service.preview('backup-01', config, 'plan-01')).resolves.toMatchObject({
+				counts: { full: true, links: 1, skippedLinks: 0, linkPaths: [linkPath] },
+			});
+			const skipped = await service.preview('backup-01', { ...config, skipLinks: true }, 'plan-01');
+			expect(skipped).toMatchObject({
+				stats: { files_restored: 2, bytes_restored: 12 },
+				counts: {
+					full: true,
+					files: 2,
+					directories: 3,
+					links: 0,
+					entries: 5,
+					totalEntries: 6,
+					skippedLinks: 1,
+					linkPaths: [linkPath],
+				},
+			});
+			expect(skipped.files.map(file => file.path)).not.toContain(linkPath);
+			await expect(
+				service.preview(
+					'backup-01',
+					{ ...config, includes: ['/srv/example-app'], skipLinks: true },
+					'plan-01'
+				)
+			).resolves.toMatchObject({
+				counts: { full: false, files: 2, directories: 3, links: 0, entries: 5, skippedLinks: 1 },
+			});
+			expect(stores.restores.create).not.toHaveBeenCalled();
+			expect(session.restore).not.toHaveBeenCalled();
+		});
+		posixIt('stages everything else, even when a skipped link has an unsafe target', async () => {
+			snapshotWithLink();
+			const id = await service.restore('backup-01', { ...config, skipLinks: true }, 'plan-01');
+			await finish(id);
+			const row = rows.get(id);
+			expect(row).toMatchObject({
+				status: 'completed',
+				inProgress: false,
+				config: { skipLinks: true, stagingOnly: true, overwrite: 'never' },
+			});
+			expect(session.restore).toHaveBeenCalledWith(snapshotId, [], row.config.target, [linkPath]);
+			expect(row.taskStats).toMatchObject({ files_restored: 2, bytes_restored: 12 });
+			await expect(fs.lstat(path.join(row.config.target, linkPath.slice(1)))).rejects.toMatchObject(
+				{ code: 'ENOENT' }
+			);
+			// No link is written, so no link proof is read from the repository.
+			expect(session.archive).not.toHaveBeenCalled();
+		});
+		posixIt('a restore that writes a skipped link anyway fails validation', async () => {
+			snapshotWithLink('index.txt', true);
+			const id = await service.restore('backup-01', { ...config, skipLinks: true }, 'plan-01');
+			await finish(id);
+			expect(rows.get(id)).toMatchObject({ status: 'failed', inProgress: false });
+			await expect(fs.stat(path.join(staging, `restore-${id}`))).rejects.toMatchObject({
+				code: 'ENOENT',
+			});
+		});
+		posixIt('a granular selection includes the rest of a link directory individually', async () => {
+			snapshotWithLink();
+			const id = await service.restore(
+				'backup-01',
+				{ ...config, includes: ['/srv/example-app'], skipLinks: true },
+				'plan-01'
+			);
+			await finish(id);
+			const row = rows.get(id);
+			expect(row).toMatchObject({ status: 'completed', config: { skipLinks: true } });
+			// Restic refuses --include with --exclude, so no exclude is passed here.
+			expect(session.restore.mock.calls[0]).toHaveLength(3);
+			expect([...session.restore.mock.calls[0][1]].sort()).toEqual([
+				'/srv/example-app/index.txt',
+				'/srv/example-app/nested',
+			]);
+			expect(row.taskStats).toMatchObject({ files_restored: 2, bytes_restored: 12 });
+			await expect(fs.lstat(path.join(row.config.target, linkPath.slice(1)))).rejects.toMatchObject(
+				{ code: 'ENOENT' }
+			);
+		});
+		posixIt(
+			'refuses link skipping it cannot express exactly, before any staging work',
+			async () => {
+				await expect(
+					service.preview('backup-01', { ...config, skipLinks: 'yes' } as any, 'plan-01')
+				).rejects.toMatchObject({ statusCode: 400 });
+				// Each skipped link is one exact Restic --exclude, never a pattern.
+				session.files.mockResolvedValue([...nodes, linkNode('/srv/example-app/li*nk')] as any);
+				await expect(
+					service.preview('backup-01', { ...config, skipLinks: true }, 'plan-01')
+				).rejects.toMatchObject({
+					statusCode: 400,
+					message: expect.stringMatching(/pattern characters/),
+				});
+				await expect(
+					service.restore('backup-01', { ...config, skipLinks: true }, 'plan-01')
+				).rejects.toMatchObject({ statusCode: 400 });
+				expect(stores.restores.create).not.toHaveBeenCalled();
+				expect(session.restore).not.toHaveBeenCalled();
+			}
+		);
+		posixIt('refuses to skip more links than one bounded Restic command can name', async () => {
+			session.files.mockResolvedValue([
+				...nodes,
+				...Array.from({ length: 1025 }, (_, n) => linkNode(`/srv/example-app/nested/l-${n}`)),
+			] as any);
+			await expect(
+				service.preview('backup-01', { ...config, skipLinks: true }, 'plan-01')
+			).rejects.toMatchObject({ statusCode: 400, message: expect.stringMatching(/At most 1,024/) });
+			// Without skipping, the preview still counts every link and lists the first 100.
+			const listed = await service.preview('backup-01', config, 'plan-01');
+			expect(listed.counts).toMatchObject({ links: 1025, skippedLinks: 0 });
+			expect(listed.counts.linkPaths).toHaveLength(100);
+		});
 	});
 	it('restores the exact full snapshot only to internal staging and persists normal restore stats', async () => {
 		const id = await service.restore('backup-01', config, 'plan-01');

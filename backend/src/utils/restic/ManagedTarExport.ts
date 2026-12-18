@@ -82,8 +82,43 @@ function timestamp(value: string): Date {
 	if (!Number.isFinite(date.getTime())) invalid();
 	return date;
 }
-function paxRecords(payload: Buffer): Record<string, string> {
+/**
+ * What to do with an extended attribute the canonical archive cannot carry exactly.
+ * Restic writes each xattr as a PAX `SCHILY.xattr.<name>` record holding the raw
+ * value bytes, so binary values, NUL-terminated values (SELinux labels) and
+ * privileged namespaces are well-formed TAR, not damage. `exact` refuses them;
+ * `omit` leaves them out of an explicitly partial or ephemeral archive.
+ */
+export type ExtendedAttributePolicy = 'exact' | 'omit';
+const PAX_KEYS = [
+	'path',
+	'linkpath',
+	'size',
+	'mtime',
+	'atime',
+	'ctime',
+	'uid',
+	'gid',
+	'uname',
+	'gname',
+	'SCHILY.acl.access',
+	'SCHILY.acl.default',
+];
+const XATTR_PREFIX = Buffer.from('SCHILY.xattr.');
+const CARRIED_XATTR = /^SCHILY\.xattr\.user\.[A-Za-z0-9_.-]{1,128}$/;
+/** UTF-8 text without NUL, or undefined; never throws. */
+function carriedText(bytes: Buffer): string | undefined {
+	try {
+		const value = decoder.decode(bytes);
+		return value.includes('\0') ? undefined : value;
+	} catch {
+		return undefined;
+	}
+}
+function paxRecords(payload: Buffer, attributes: ExtendedAttributePolicy): Record<string, string> {
 	const result: Record<string, string> = Object.create(null);
+	// Exact key bytes, so an omitted attribute still cannot be repeated ambiguously.
+	const keys = new Set<string>();
 	for (let offset = 0; offset < payload.length; ) {
 		const separator = payload.indexOf(32, offset);
 		if (separator < 0 || separator - offset > 7) invalid();
@@ -93,29 +128,27 @@ function paxRecords(payload: Buffer): Record<string, string> {
 		if (end > payload.length || end <= separator + 2 || payload[end - 1] !== 10) invalid();
 		const equals = payload.indexOf(61, separator + 1);
 		if (equals < 0 || equals >= end - 1) invalid();
-		const key = text(payload.subarray(separator + 1, equals));
-		const value = text(payload.subarray(equals + 1, end - 1));
-		if (Object.hasOwn(result, key) || value.includes('\0')) invalid();
-		if (
-			![
-				'path',
-				'linkpath',
-				'size',
-				'mtime',
-				'atime',
-				'ctime',
-				'uid',
-				'gid',
-				'uname',
-				'gname',
-				'SCHILY.acl.access',
-				'SCHILY.acl.default',
-			].includes(key) &&
-			!/^SCHILY\.xattr\.user\.[A-Za-z0-9_.-]{1,128}$/.test(key)
-		)
-			throw new ManagedExportError('tar-extension-unsupported');
-		result[key] = value;
+		const rawKey = payload.subarray(separator + 1, equals);
+		const rawValue = payload.subarray(equals + 1, end - 1);
 		offset = end;
+		const identity = rawKey.toString('latin1');
+		if (keys.has(identity)) invalid();
+		keys.add(identity);
+		if (rawKey.subarray(0, XATTR_PREFIX.length).equals(XATTR_PREFIX)) {
+			const key = carriedText(rawKey);
+			const value = carriedText(rawValue);
+			if (key !== undefined && value !== undefined && CARRIED_XATTR.test(key)) {
+				result[key] = value;
+				continue;
+			}
+			if (attributes === 'omit') continue;
+			throw new ManagedExportError('extended-attribute-unsupported');
+		}
+		const key = text(rawKey);
+		if (!PAX_KEYS.includes(key)) throw new ManagedExportError('tar-extension-unsupported');
+		const value = text(rawValue);
+		if (value.includes('\0')) invalid();
+		result[key] = value;
 	}
 	return result;
 }
@@ -186,7 +219,8 @@ class TarReader {
 		private readonly proof: ManagedExportProof,
 		private readonly pack: tar.Pack,
 		private readonly compare: boolean,
-		private readonly signal: AbortSignal
+		private readonly signal: AbortSignal,
+		private readonly attributes: ExtendedAttributePolicy
 	) {
 		this.cursor = proof.createCursor();
 	}
@@ -368,7 +402,7 @@ class TarReader {
 			const payload = Buffer.concat(this.extended);
 			if (this.extendedType === 'x') {
 				if (this.pax) invalid();
-				this.pax = paxRecords(payload);
+				this.pax = paxRecords(payload, this.attributes);
 			} else {
 				if (payload.at(-1) !== 0 || payload.subarray(0, -1).includes(0)) invalid();
 				const value = text(payload.subarray(0, -1));
@@ -430,7 +464,9 @@ async function runManagedExport(
 	signal: AbortSignal,
 	compare = true,
 	observe?: (value: Partial<ExportPerformance>) => void,
-	onActivity?: ArchiveActivityObserver
+	onActivity?: ArchiveActivityObserver,
+	// A durable proof's policy follows its mode, so a Full proof never omits.
+	attributes: ExtendedAttributePolicy = proof.mode === 'regular-files' ? 'omit' : 'exact'
 ): Promise<ManagedExportSummary> {
 	index.assertExportEntries(proof.mode);
 	if (compare && !proof.summary) throw new ManagedExportError('export-proof-missing');
@@ -451,7 +487,7 @@ async function runManagedExport(
 			done(null, chunk);
 		},
 	});
-	const reader = new TarReader(index, proof, pack, compare, signal);
+	const reader = new TarReader(index, proof, pack, compare, signal, attributes);
 	let validationFailure: unknown;
 	const input = new Writable({
 		write(chunk, _encoding, done) {
@@ -505,12 +541,15 @@ async function runManagedExport(
 	}
 }
 
+/** `attributes` is only for a private proof that is never offered as an export;
+ * a durable proof keeps the policy of its mode. */
 export async function prepareManagedExport(
 	index: ArchiveIndex,
 	session: ManagedRepositorySession,
 	proof: ManagedExportProof,
 	signal: AbortSignal,
-	onActivity?: ArchiveActivityObserver
+	onActivity?: ArchiveActivityObserver,
+	attributes?: ExtendedAttributePolicy
 ) {
 	if (proof.summary) return proof.summary;
 	return runManagedExport(
@@ -525,7 +564,8 @@ export async function prepareManagedExport(
 		signal,
 		false,
 		undefined,
-		onActivity
+		onActivity,
+		attributes
 	);
 }
 
@@ -542,7 +582,9 @@ export function streamManagedExport(
 }
 
 /** One-pass selected-directory transfer. Uses an ephemeral proof, never a durable
- * Ready export or a resumable authorization. Full export preparation is unchanged. */
+ * Ready export or a resumable authorization. Full export preparation is unchanged.
+ * Its response has already started when a header is read, so a refusal could only
+ * break the transfer: extended attributes it cannot carry are left out instead. */
 export function streamSelectedManagedArchive(
 	index: ArchiveIndex,
 	session: ManagedRepositorySession,
@@ -550,5 +592,15 @@ export function streamSelectedManagedArchive(
 	destination: Writable,
 	signal: AbortSignal
 ) {
-	return runManagedExport(index, session, proof, destination, signal, false);
+	return runManagedExport(
+		index,
+		session,
+		proof,
+		destination,
+		signal,
+		false,
+		undefined,
+		undefined,
+		'omit'
+	);
 }

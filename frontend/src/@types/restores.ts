@@ -116,6 +116,8 @@ export interface RestoreSettings {
    delete: boolean;
    replicationId?: string;
    storageId?: string;
+   /** Staged recovery only: leave every symbolic link in the selection out. */
+   skipLinks?: boolean;
    /** Managed Agent backups only: restore on the Agent host instead of server staging. */
    destination?: 'server' | 'agent-host';
    agentHostRoot?: string;

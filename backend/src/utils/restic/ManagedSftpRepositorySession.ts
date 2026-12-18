@@ -160,7 +160,13 @@ export interface ManagedRepositorySession {
 		id: string,
 		consume: (node: ManagedSnapshotNode) => void | Promise<void>
 	): Promise<void>;
-	restore(id: string, selectedFiles: string[], stagingPath: string): Promise<ManagedRestoreSummary>;
+	/** `excludedFiles` (exact paths, never with `selectedFiles`) leaves entries out of a full restore. */
+	restore(
+		id: string,
+		selectedFiles: string[],
+		stagingPath: string,
+		excludedFiles?: string[]
+	): Promise<ManagedRestoreSummary>;
 	/** Full snapshot TAR only; no client-controlled path, format or command. */
 	archive(id: string, destination: Writable, onActivity?: ArchiveActivityObserver): Promise<void>;
 	/** Exact validated snapshot item only; files are raw, directories are TAR. */
@@ -483,8 +489,12 @@ export class ManagedSftpRepositorySession implements ManagedRepositorySessionPro
 					});
 					return nodes;
 				},
-				restore: async (id, selectedFiles, stagingPath) => {
+				restore: async (id, selectedFiles, stagingPath, excludedFiles = []) => {
 					checkId(id);
+					// Restic refuses --include with --exclude. Callers pass exact, validated
+					// snapshot paths without pattern characters.
+					if (selectedFiles.length && excludedFiles.length)
+						throw new AppError(400, 'Restic cannot combine include and exclude paths.');
 					const output = await execute(
 						[
 							'restore',
@@ -494,6 +504,7 @@ export class ManagedSftpRepositorySession implements ManagedRepositorySessionPro
 							'--overwrite',
 							'never',
 							...selectedFiles.flatMap(file => ['--include', file]),
+							...excludedFiles.flatMap(file => ['--exclude', file]),
 						],
 						'native-restore'
 					);

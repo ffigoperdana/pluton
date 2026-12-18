@@ -221,7 +221,7 @@ function PreparationPanel({ backupId, close }: { backupId: string; close: () => 
                <input type="radio" name="export-mode" checked={mode === 'regular-files'} onChange={() => select({ mode: 'regular-files' })} />{' '}
                Download Regular Files Only
             </label>
-            <p>Partial archive excluding symbolic links and special filesystem entries.</p>
+            <p>Partial archive excluding symbolic links, special filesystem entries and extended attributes it cannot carry exactly.</p>
          </fieldset>
          <p>
             Selected mode: {mode === 'full' ? 'Full Download' : 'Download Regular Files Only'}.{' '}
@@ -229,8 +229,8 @@ function PreparationPanel({ backupId, close }: { backupId: string; close: () => 
          </p>
          {mode === 'regular-files' && (
             <p role="note" className={styles.partialWarning}>
-               This is a partial export. Symbolic links and special filesystem entries are excluded. It may not be sufficient to restore the
-               application completely.
+               This is a partial export. Symbolic links and special filesystem entries are excluded, as are extended attributes with binary
+               values or outside the user namespace, such as SELinux labels. It may not be sufficient to restore the application completely.
             </p>
          )}
          {delivery === 'reliable' ? (

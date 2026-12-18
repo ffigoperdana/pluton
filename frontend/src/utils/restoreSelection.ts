@@ -74,6 +74,49 @@ export function toggleRestoreSelection(files: RestoreEntry[], selection: Restore
    return encodeRestoreSelection(files, selected);
 }
 
+/** How one browsed path relates to the include list: chosen itself, restored
+ * because an ancestor directory is included, or not included. */
+export function includeState(includes: string[], pathname: string): 'included' | 'parent' | 'none' {
+   if (includes.includes(pathname)) return 'included';
+   return includes.some((include) => include !== pathname && contains(include, pathname)) ? 'parent' : 'none';
+}
+
+/** Counts the server validated for a staged restore preview. Staged restores
+ * never load the snapshot inventory into the browser, so these are the only
+ * counts the confirmation can truthfully show. */
+export type StagedRestoreCounts = {
+   full: boolean;
+   files: number;
+   directories: number;
+   links: number;
+   entries: number;
+   totalEntries: number;
+   /** Symbolic links left out because the user chose to skip them. */
+   skippedLinks?: number;
+   /** Where the selection's symbolic links are (bounded), restored or skipped. */
+   linkPaths?: string[];
+};
+
+const count = (value: number) => value.toLocaleString('en-US');
+// Same units as utils/helpers formatBytes, kept here so this module stays free of browser globals.
+const size = (bytes: number) => {
+   const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+   let value = bytes || 0;
+   let unit = 0;
+   while (value >= 1024 && unit < units.length - 1) {
+      value /= 1024;
+      unit++;
+   }
+   return `${value.toFixed(2)} ${units[unit]}`;
+};
+
+export function stagedRestoreSummary(counts: StagedRestoreCounts, bytes: number) {
+   const parts = [`${count(counts.files)} files`, `${count(counts.directories)} directories`];
+   if (counts.links) parts.push(`${count(counts.links)} symbolic links`);
+   const skipped = counts.skippedLinks ? `; ${count(counts.skippedLinks)} symbolic links skipped` : '';
+   return `${counts.full ? 'Entire snapshot' : 'Selection'}: ${parts.join(' + ')} (${count(counts.entries)} of ${count(counts.totalEntries)} snapshot entries, ${size(bytes)}${skipped})`;
+}
+
 export function restoreSelectionSummary(files: RestoreEntry[], selection: RestoreSelection) {
    const selected = selectedRestorePaths(files, selection);
    const regularFiles = files.filter((file) => !file.isDirectory && (!file.type || file.type === 'file')),

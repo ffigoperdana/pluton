@@ -267,6 +267,30 @@ describe('verified replica recovery eligibility and isolated integrity', () => {
 		if (includes[0]?.endsWith('.sql'))
 			await expect(fs.stat(path.join(target, 'srv'))).rejects.toMatchObject({ code: 'ENOENT' });
 	});
+	it('replica recovery restores every entry and refuses to skip symbolic links', async () => {
+		const target = path.join(root, 'target');
+		await fs.mkdir(target);
+		await expect(
+			f.service.withReplica(
+				'backup-01',
+				'plan-01',
+				'replica-01',
+				new AbortController().signal,
+				async recovery =>
+					recovery.replicaStage(
+						await recovery.testBinding('backup-01', 'plan-01'),
+						{ ...config, skipLinks: true },
+						target,
+						new AbortController().signal,
+						() => {},
+						async () => {}
+					)
+			)
+		).rejects.toMatchObject({ statusCode: 400 });
+		expect(session.archive).not.toHaveBeenCalled();
+		expect(session.restore).not.toHaveBeenCalled();
+		expect(await fs.readdir(target)).toEqual([]);
+	});
 	it('detects same-length staged corruption and never reports successful recovery', async () => {
 		const target = path.join(root, 'target');
 		await fs.mkdir(target);

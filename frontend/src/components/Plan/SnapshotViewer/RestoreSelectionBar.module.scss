@@ -1,0 +1,67 @@
+// Restore selection summary above the staged snapshot browser. Theme tokens only.
+.selectionBar {
+   padding: 12px;
+   border-bottom: 1px solid var(--line-color);
+   font-size: 0.8rem;
+   p {
+      margin: 8px 0 0;
+      color: var(--content-text-color-light);
+   }
+}
+.summary {
+   display: flex;
+   flex-wrap: wrap;
+   align-items: center;
+   gap: 8px;
+}
+.listLabel {
+   margin: 10px 0 0;
+   font-size: 0.7rem;
+   font-weight: 600;
+   text-transform: uppercase;
+   letter-spacing: 0.03em;
+   color: var(--content-text-color-light);
+}
+.paths {
+   max-height: 120px;
+   overflow-y: auto;
+   margin: 4px 0 0;
+   padding: 0;
+   list-style: none;
+   li {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 3px 0;
+   }
+   code {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+   }
+}
+.button {
+   display: inline-flex;
+   align-items: center;
+   flex-shrink: 0;
+   height: 26px;
+   padding: 0 10px;
+   border: 1px solid var(--line-color);
+   border-radius: 5px;
+   background: var(--content-background-color);
+   color: var(--content-text-color);
+   font-size: 0.72rem;
+   font-weight: 500;
+   white-space: nowrap;
+   &:hover {
+      border-color: var(--primary-color);
+      color: var(--primary-color);
+      background: var(--primary-color-light);
+   }
+}
+.removeButton:hover {
+   border-color: var(--error-text-color);
+   color: var(--error-text-color);
+   background: var(--error-bg-color);
+}
