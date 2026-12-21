@@ -19,7 +19,11 @@ import { registerSpaFallback } from './utils/spaFallback';
 import session from 'express-session';
 import createMemoryStore from 'memorystore';
 import helmet from 'helmet';
-import rateLimit from 'express-rate-limit';
+import {
+	createAuthLimiter,
+	createBrowserApiLimiter,
+	createSetupLimiter,
+} from './utils/browserRateLimits';
 import { db, sqlite } from './db';
 import { createPlanRouter } from './routes/plans';
 import { createDeviceRouter } from './routes/devices';
@@ -614,25 +618,15 @@ export async function createApp(): Promise<{ app: Express; shutdown: () => Promi
 	// longer exhaust the bucket a running Agent backup depends on.
 	app.use('/api/agent', createAgentRouter(agentController, agentService));
 
-	// Rate Limiter
-	const apiLimiter = rateLimit({
-		windowMs: 15 * 60 * 1000, // 15 minutes
-		max: 1000, // Limit each IP to 1000 requests per window
-		standardHeaders: true,
-		legacyHeaders: false,
-	});
+	// Rate Limiter: 1000 requests per 15 minutes per address, answered as JSON.
+	const apiLimiter = createBrowserApiLimiter();
 
 	app.use('/api/', apiLimiter);
 
 	// Strict rate limiter for setup routes (unauthenticated)
-	const setupLimiter = rateLimit({
-		windowMs: 15 * 60 * 1000, // 15 minutes
-		max: 10, // Only 10 attempts per window
-		standardHeaders: true,
-		legacyHeaders: false,
-	});
+	const setupLimiter = createSetupLimiter();
 	// Strict authentication rate limiter to prevent brute-force attacks
-	const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 10 });
+	const authLimiter = createAuthLimiter();
 
 	app.use('/api/setup', setupLimiter, createSetupRouter(setupController)); // Setup route (no auth required)
 	app.use('/api/user', createUserRouter(userController, authLimiter));

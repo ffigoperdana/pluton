@@ -5,6 +5,7 @@ import { APP_NAME } from '../../utils/constants';
 import Icon from '../../components/common/Icon/Icon';
 import { useLogin } from '../../services/users';
 import PageTitle from '../../components/App/PageTitle/PageTitle';
+import RequestGuardNotice from '../../components/App/RequestGuardNotice/RequestGuardNotice';
 
 const Login = () => {
    const [error, setError] = useState<LoginError | null>(null);
@@ -59,6 +60,7 @@ const Login = () => {
    return (
       <div className={classes.loginPage}>
          <PageTitle title={`Login`} />
+         <RequestGuardNotice />
          <div className={classes.loginLogo}>
             <h3>
                <Logo size={36} /> <span>{APP_NAME}</span>

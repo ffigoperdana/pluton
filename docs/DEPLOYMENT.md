@@ -168,6 +168,39 @@ Do not print expanded Compose config or full Docker inspect output: both can
 contain credentials. Loopback HEAD/spider is intentionally NOT a web Host-policy
 exemption. The fixed GET probe needs no extra browser origin or trust proxy.
 
+### Behind a WAF or rate-limiting proxy
+
+Some proxies (BunkerWeb, for example) ban an address after a number of
+refused requests in a short time, by default including 401, 403 and 429
+answers, and limit requests per URL. An open GoRecover page polls several
+URLs, so a strict profile can ban an administrator who only leaves a page open.
+
+The web UI guards against this itself:
+
+- A non-JSON 403 or 429 from the proxy, or the server's own shared limit
+  (a JSON 429 with code `api-rate-limited`), pauses API requests in the
+  browser. They are refused locally instead of being sent, and after the
+  pause one probe request at a time checks whether the block has ended. Pauses
+  start at 60 s for a block and 10 s for a rate limit, double on each repeat
+  up to 15 minutes, and honour Retry-After. A banner explains the pause and
+  offers "Try now".
+- Queries are retried only after network or server (5xx) failures, at most
+  twice, and returning to the tab no longer refetches every query at once.
+- A proxy's HTML page is reported as a readable error, a failed session check
+  that is not a 401 no longer signs the user out, and a page that fails to
+  render shows a message instead of a blank page.
+
+The server answers its own limits as JSON with a code and Retry-After:
+`api-rate-limited` (1000 requests per 15 minutes per address on `/api/`,
+Agent routes excluded), `setup-rate-limited` and `auth-rate-limited`
+(10 per 15 minutes each).
+
+On the proxy, for the GoRecover host only, prefer a per-URL limit of about
+10 requests per second and count only answers that indicate scanning
+(400, 404, 405, 444) toward a ban, so 401, 403 and 429 from a signed-in
+session do not. A shorter ban time limits the cost of a false positive. Keep
+the proxy's attack rules (such as ModSecurity) enabled.
+
 Inspect non-secret image metadata when diagnosing a release:
 
 ~~~sh
