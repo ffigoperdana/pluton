@@ -10,6 +10,27 @@ interface LoginCredentials {
 
 export type InstallType = 'docker' | 'binary' | 'server' | 'dev';
 
+/** The server answered that there is no valid session (HTTP 401): sign in again. */
+export class SignedOutError extends Error {
+   status = 401;
+   constructor() {
+      super('Invalid authentication');
+      this.name = 'SignedOutError';
+   }
+}
+
+/** Reads a JSON answer, or explains what came back instead of `Unexpected token '<'`. */
+async function jsonAnswer(res: Response) {
+   if (!/\bapplication\/(?:[\w.-]+\+)?json\b/i.test(res.headers.get('Content-Type') || '')) {
+      const error = new Error(
+         `The server answered with a web page instead of data (HTTP ${res.status}). A proxy or firewall in front of it may have refused this browser.`,
+      ) as Error & { status?: number };
+      error.status = res.status;
+      throw error;
+   }
+   return res.json();
+}
+
 //VALIDATE USER
 export async function validateAuth() {
    const res = await fetch(`${API_URL}/user/validate`, { method: 'GET', credentials: 'include' });
@@ -26,11 +47,15 @@ export async function validateAuth() {
    (window as any).plutonInstallType = installType;
    (window as any).plutonSetupPending = setupPending;
 
+   if (res.status === 401) throw new SignedOutError();
    if (!res.ok) {
-      throw new Error('Invalid authentication');
+      // Not a sign-out: the session may still be valid once the server answers again.
+      const error = new Error(`The server could not confirm your session (HTTP ${res.status}). Try again shortly.`) as Error & { status?: number };
+      error.status = res.status;
+      throw error;
    }
 
-   const data = await res.json();
+   const data = await jsonAnswer(res);
    return {
       ...data,
       appVersion,
@@ -44,6 +69,8 @@ export function useAuth() {
       queryKey: ['auth'],
       queryFn: validateAuth,
       refetchOnMount: true,
+      // One request on return to the tab notices an expired session; other queries no longer refetch on focus.
+      refetchOnWindowFocus: true,
       retry: false,
    });
 }
@@ -57,7 +84,7 @@ export async function loginUser(credentials: LoginCredentials) {
       headers: header,
       body: JSON.stringify(credentials),
    });
-   const data = await res.json();
+   const data = await jsonAnswer(res);
    if (!data.success) {
       throw new Error(data.error);
    }

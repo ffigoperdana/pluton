@@ -1,8 +1,8 @@
-import { Routes, Route, Navigate } from 'react-router';
+import { Routes, Route, Navigate, useLocation } from 'react-router';
 import Plans from './routes/Plans/Plans';
 import Login from './routes/Login/Login';
 import Setup from './routes/Setup/Setup';
-import { useAuth } from './services/users';
+import { SignedOutError, useAuth } from './services/users';
 import App from './components/App/App/App';
 import Settings from './routes/Settings/Settings';
 import Storages from './routes/Storages/Storages';
@@ -19,6 +19,10 @@ import DatabaseRestores from './routes/DatabaseRestores/DatabaseRestores';
 import Mcp from './routes/Mcp/Mcp';
 import { ExportActivityProvider } from './context/ExportActivityContext';
 import ExportActivity from './components/App/ExportActivity/ExportActivity';
+import AppErrorBoundary from './components/App/AppErrorBoundary/AppErrorBoundary';
+import RequestGuardNotice from './components/App/RequestGuardNotice/RequestGuardNotice';
+import ServerUnavailable from './components/App/ServerUnavailable/ServerUnavailable';
+import { installedRequestGuard } from './utils/requestGuard';
 
 function PublicRoute({ children }: { children: React.ReactNode }) {
    const { data: authData, isLoading: authLoading } = useAuth();
@@ -39,7 +43,8 @@ function PublicRoute({ children }: { children: React.ReactNode }) {
 }
 
 function ProtectedLayout() {
-   const { data: authData, isError: authError, isLoading: authLoading } = useAuth();
+   const { data: authData, error: authError, isLoading: authLoading, refetch: refetchAuth, isFetching: authFetching } = useAuth();
+   const { pathname } = useLocation();
 
    if (authLoading) {
       return (
@@ -56,14 +61,35 @@ function ProtectedLayout() {
       return <Navigate to="/setup" replace />;
    }
 
-   // If auth failed, redirect to login
-   if (authError) {
+   // Only a signed-out answer sends the user to the login page. A blocked or
+   // failing request says nothing about the session, so keep it and say why.
+   if (authError instanceof SignedOutError) {
       return <Navigate to="/login" replace />;
+   }
+   if (authError && !authData) {
+      return (
+         <>
+            <RequestGuardNotice />
+            <ServerUnavailable
+               message={authError.message}
+               retrying={authFetching}
+               onRetry={() => {
+                  // While requests are paused, probe first; the session is checked again once the block ends.
+                  const guard = installedRequestGuard();
+                  if (guard?.getState()) guard.resume();
+                  else void refetchAuth();
+               }}
+            />
+         </>
+      );
    }
 
    return (
       <ExportActivityProvider>
-         <App />
+         <RequestGuardNotice />
+         <AppErrorBoundary resetKey={pathname}>
+            <App />
+         </AppErrorBoundary>
          <ExportActivity />
          <Footer version={authData?.appVersion || ''} revision={(window as any).plutonRevision} />
       </ExportActivityProvider>

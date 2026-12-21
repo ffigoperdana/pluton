@@ -1,0 +1,53 @@
+// Fallback shown instead of a blank page when a page fails to render. Theme tokens only.
+.fallback {
+   max-width: 560px;
+   margin: 80px auto;
+   padding: 24px;
+   border: 1px solid var(--line-color);
+   border-radius: 8px;
+   background: var(--content-background-color);
+   color: var(--content-text-color);
+   h2 {
+      margin: 0 0 12px;
+      font-size: 1.1rem;
+   }
+   p {
+      margin: 0 0 12px;
+      line-height: 1.5;
+   }
+}
+// Full-page messages shown alongside the request guard banner start below it.
+.belowNotice {
+   margin-top: 180px;
+}
+.detail {
+   padding: 8px 10px;
+   border-radius: 6px;
+   background: var(--error-bg-color);
+   color: var(--error-text-color);
+   font-size: 0.85rem;
+   overflow-wrap: anywhere;
+}
+.actions {
+   display: flex;
+   flex-wrap: wrap;
+   gap: 8px;
+   margin-top: 16px;
+}
+.button {
+   padding: 8px 14px;
+   border: 1px solid var(--line-color);
+   border-radius: 6px;
+   background: transparent;
+   color: var(--content-text-color);
+   font-size: 0.85rem;
+   cursor: pointer;
+   &:hover:not(:disabled) {
+      border-color: var(--primary-color);
+      color: var(--primary-color);
+   }
+   &:disabled {
+      opacity: 0.55;
+      cursor: default;
+   }
+}

@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { API_URL } from '../utils/constants';
 import { mutationResponse, parseApiResponse } from '../utils/httpResponse';
+import { recoveryTestActive } from '../utils/recoveryTestPolling';
 import type {
    InternalTargetView,
    RecoveryPolicy,
@@ -30,7 +31,8 @@ export function useRecoveryTests(planId: string, enabled = true, displayedBackup
          backupIds.length ? request<RecoveryTest[]>(planId, 'tests/lookup', 'POST', { backupIds }) : request<RecoveryTest[]>(planId, 'tests'),
       enabled: enabled && !!planId,
       retry: false,
-      refetchInterval: 5000,
+      // Every 5 s while a test is queued or running; otherwise once a minute still picks up scheduled tests.
+      refetchInterval: (query) => (recoveryTestActive(query.state.data) ? 5000 : 60_000),
    });
 }
 export function useRecoveryConfiguration(planId?: string) {

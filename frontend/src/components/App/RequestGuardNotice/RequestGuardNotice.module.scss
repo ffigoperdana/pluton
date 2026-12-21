@@ -1,0 +1,47 @@
+// Banner shown while API requests are paused by the request guard. Theme tokens only.
+.notice {
+   position: fixed;
+   top: 12px;
+   left: 50%;
+   z-index: 1000;
+   display: flex;
+   align-items: flex-start;
+   gap: 12px;
+   width: min(640px, calc(100vw - 24px));
+   padding: 12px 14px;
+   transform: translateX(-50%);
+   border: 1px solid var(--warning-text-color);
+   border-radius: 8px;
+   background: var(--warning-bg-color);
+   color: var(--warning-text-color);
+   font-size: 0.85rem;
+   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.18);
+}
+.text {
+   flex: 1;
+   strong {
+      display: block;
+      margin-bottom: 4px;
+   }
+   p {
+      margin: 0 0 4px;
+      line-height: 1.45;
+   }
+}
+.wait {
+   font-weight: 600;
+}
+.button {
+   flex-shrink: 0;
+   padding: 6px 12px;
+   border: 1px solid var(--warning-text-color);
+   border-radius: 6px;
+   background: transparent;
+   color: var(--warning-text-color);
+   font-size: 0.8rem;
+   cursor: pointer;
+   &:disabled {
+      opacity: 0.55;
+      cursor: default;
+   }
+}
