@@ -11,6 +11,7 @@ import {
 	type AgentIdentity,
 } from '../db/schema/agents';
 import { AGENT_COMMAND_TYPES, type AgentInventory } from '../types/agents';
+import type { AgentCommandContact } from '../utils/agentLiveness';
 
 type NewAgentIdentity = {
 	agentId: string;
@@ -464,6 +465,25 @@ export class AgentStore {
 				inArray(agentCommands.state, ['leased', 'acknowledged', 'running']),
 				gt(agentCommands.leaseExpiresAt, now)
 			),
+		}));
+	}
+
+	/**
+	 * The Agent's commands whose lease ends after its last heartbeat. Only these can show
+	 * that the Agent was there later than that heartbeat (see agentOnlineUntil).
+	 */
+	async getCommandContacts(agentId: string, lastSeen: Date | null): Promise<AgentCommandContact[]> {
+		const commands = await this.db.query.agentCommands.findMany({
+			columns: { state: true, leaseExpiresAt: true, completedAt: true },
+			where: and(
+				eq(agentCommands.agentId, agentId),
+				gt(agentCommands.leaseExpiresAt, lastSeen ?? new Date(0))
+			),
+		});
+		return commands.map(command => ({
+			state: command.state,
+			leaseExpiresAt: command.leaseExpiresAt?.getTime() ?? null,
+			completedAt: command.completedAt?.getTime() ?? null,
 		}));
 	}
 

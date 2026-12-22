@@ -17,7 +17,10 @@ import {
 	type NotificationPayload,
 	type Subscription,
 } from '../types/notificationDelivery';
+import { agentOnlineUntil } from '../utils/agentLiveness';
 type Row = Record<string, any>;
+/** SQLite keeps Agent and command times in seconds. */
+const milliseconds = (seconds: unknown) => (typeof seconds === 'number' ? seconds * 1000 : null);
 const id = (prefix: string) => `${prefix}_${randomBytes(16).toString('hex')}`;
 const maxPending = 10000,
 	maxHistory = 20000;
@@ -321,21 +324,26 @@ export class NotificationDeliveryStore {
 		})();
 	}
 	/**
-	 * Agent liveness as the UI shows it: a fresh heartbeat, or a live command lease (a busy Agent
-	 * sends no heartbeat). An Agent offline for longer than `graceMs` raises `agent.offline` once;
-	 * its return raises `agent.online`. An outage that predates the first observation, and the
-	 * downtime of the Pluton server itself (`watchingSince`), never raise an alert.
+	 * Agent liveness as the UI shows it (agentOnlineUntil): a fresh heartbeat, or a command that
+	 * shows the Agent was there, because an Agent sends no heartbeat while it executes one. The
+	 * grace period starts when that evidence ends, never at a heartbeat from before a long backup.
+	 * An Agent offline for longer than `graceMs` raises `agent.offline` once; its return raises
+	 * `agent.online`. An outage that predates the first observation, and the downtime of the
+	 * Pluton server itself (`watchingSince`), never raise an alert.
 	 */
 	reconcileAgents(input: { timeoutMs: number; graceMs: number; watchingSince: number }): number {
 		return this.sqlite.transaction(() => {
 			const now = this.clock();
 			const agents = this.sqlite
 				.prepare(
-					`SELECT a.agent_id,a.device_id,a.last_seen,d.name AS device_name,
-					 EXISTS(SELECT 1 FROM agent_commands c WHERE c.agent_id=a.agent_id AND c.state IN ('leased','acknowledged','running') AND c.lease_expires_at>?) AS busy
+					`SELECT a.agent_id,a.device_id,a.last_seen,d.name AS device_name
 					 FROM agent_identities a LEFT JOIN devices d ON d.id=a.device_id WHERE a.revoked_at IS NULL`
 				)
-				.all(Math.floor(now / 1000)) as Row[];
+				.all() as Row[];
+			// The unary + keeps SQLite on the lease index: a few recent rows, not the Agent's history.
+			const contacts = this.sqlite.prepare(
+				'SELECT state,lease_expires_at,completed_at FROM agent_commands WHERE +agent_id=? AND lease_expires_at>?'
+			);
 			this.sqlite
 				.prepare(
 					'DELETE FROM notification_agent_states WHERE agent_id NOT IN (SELECT agent_id FROM agent_identities WHERE revoked_at IS NULL)'
@@ -346,8 +354,17 @@ export class NotificationDeliveryStore {
 			);
 			let emitted = 0;
 			for (const agent of agents) {
-				const lastSeenMs = typeof agent.last_seen === 'number' ? agent.last_seen * 1000 : null;
-				const online = !!agent.busy || (lastSeenMs !== null && now - lastSeenMs <= input.timeoutMs);
+				const lastSeenMs = milliseconds(agent.last_seen);
+				const onlineUntil = agentOnlineUntil(
+					lastSeenMs,
+					(contacts.all(agent.agent_id, agent.last_seen ?? 0) as Row[]).map(command => ({
+						state: command.state,
+						leaseExpiresAt: milliseconds(command.lease_expires_at),
+						completedAt: milliseconds(command.completed_at),
+					})),
+					input.timeoutMs
+				);
+				const online = onlineUntil !== null && now <= onlineUntil;
 				const state = this.sqlite
 					.prepare('SELECT * FROM notification_agent_states WHERE agent_id=?')
 					.get(agent.agent_id) as Row | undefined;
@@ -369,7 +386,7 @@ export class NotificationDeliveryStore {
 						save.run(agent.agent_id, null, 0, now);
 					continue;
 				}
-				const since = lastSeenMs === null ? now : lastSeenMs + input.timeoutMs;
+				const since = onlineUntil ?? now;
 				if (!state) {
 					// First observation of an outage that already exists: baseline, no alert.
 					save.run(agent.agent_id, since, 1, now);

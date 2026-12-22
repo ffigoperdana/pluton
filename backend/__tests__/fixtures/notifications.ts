@@ -15,7 +15,7 @@ export function notificationFixture() {
 	 CREATE TABLE storages(id TEXT PRIMARY KEY,name TEXT);
 	 CREATE TABLE devices(id TEXT PRIMARY KEY,name TEXT);
 	 CREATE TABLE agent_identities(agent_id TEXT PRIMARY KEY,device_id TEXT,last_seen INTEGER,revoked_at INTEGER);
-	 CREATE TABLE agent_commands(id TEXT PRIMARY KEY,agent_id TEXT,state TEXT,lease_expires_at INTEGER);
+	 CREATE TABLE agent_commands(id TEXT PRIMARY KEY,agent_id TEXT,state TEXT,lease_expires_at INTEGER,completed_at INTEGER);
 	 CREATE TABLE managed_replication_jobs(id TEXT PRIMARY KEY,backup_id TEXT,plan_id TEXT,replication_id TEXT,destination_storage_id TEXT,source_snapshot_id TEXT,status TEXT,attempts INTEGER,last_error_code TEXT,created_at INTEGER,updated_at INTEGER);
 	 INSERT INTO storages VALUES ('storage-02','Example replica');
 	 INSERT INTO devices VALUES ('app-01','app-01');

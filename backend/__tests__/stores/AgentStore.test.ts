@@ -449,6 +449,43 @@ describe('AgentStore durable command queue', () => {
 		expect(await store.hasLiveCommand('agent-1', start)).toBe(false);
 	});
 
+	it('returns only commands leased beyond the last heartbeat as contacts, through completion', async () => {
+		// completeCommand stamps the wall clock, so this run is timed around it.
+		const heartbeat = new Date(Math.floor(Date.now() / 1000) * 1000 - 36 * 60_000);
+		expect(await store.getCommandContacts('agent-1', heartbeat)).toEqual([]);
+		for (const id of ['old', 'backup', 'waiting'])
+			await store.enqueueCommand({
+				id: `command-${id}`,
+				agentId: 'agent-1',
+				type: 'BACKUP_FILESYSTEM',
+				payload: {},
+				idempotencyKey: `idem-${id}`,
+			});
+		sqlite
+			.prepare(
+				"UPDATE agent_commands SET state='completed',lease_expires_at=?,completed_at=? WHERE id='command-old'"
+			)
+			.run(heartbeat.getTime() / 1000 - 60, heartbeat.getTime() / 1000 - 90);
+		sqlite.prepare("UPDATE agent_commands SET created_at=1 WHERE id='command-backup'").run();
+		const leased = await store.leaseNext('agent-1', 'backup-token', 3_600_000, heartbeat);
+		expect(leased?.id).toBe('command-backup');
+		const leaseExpiresAt = heartbeat.getTime() + 3_600_000;
+		expect(await store.getCommandContacts('agent-1', heartbeat)).toEqual([
+			{ state: 'leased', leaseExpiresAt, completedAt: null },
+		]);
+
+		const before = Math.floor(Date.now() / 1000) * 1000;
+		await store.completeCommand('agent-1', 'command-backup', 'backup-token', 1, true);
+		const [contact, ...rest] = await store.getCommandContacts('agent-1', heartbeat);
+		expect(rest).toEqual([]);
+		expect(contact).toMatchObject({ state: 'completed', leaseExpiresAt });
+		expect(contact.completedAt).toBeGreaterThanOrEqual(before);
+		// The next heartbeat is newer evidence once it passes the lease; other Agents see nothing.
+		expect(await store.getCommandContacts('agent-1', new Date(leaseExpiresAt))).toEqual([]);
+		expect(await store.getCommandContacts('agent-2', heartbeat)).toEqual([]);
+		expect(await store.getCommandContacts('agent-1', null)).toHaveLength(2);
+	});
+
 	it('reads a command by id regardless of agent and reports a missing one as null', async () => {
 		await store.enqueueCommand({
 			id: 'command-lookup',
