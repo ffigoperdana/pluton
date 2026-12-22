@@ -41,6 +41,17 @@ materialization at that poll still requires a fresh healthy report, so a source
 that lost access fails the run visibly instead of running on the old report.
 Plan creation and changes keep the strict check.
 
+## Status right after a command
+
+The lease ends with the command, and the next heartbeat follows at the Agent's next
+poll (15 seconds by default). For the status in the UI and for the `agent.offline`
+notification, the outcome the Agent reports counts like a heartbeat, so the Agent
+stays online in between. `lastSeen` still moves only with a heartbeat.
+
+Queueing a run is unchanged: it needs a fresh heartbeat or a live lease. In those few
+seconds a manual run can still be refused as offline, and a scheduled run waits one
+offline timeout and tries again ([SCHEDULED_AGENT_OFFLINE.md](SCHEDULED_AGENT_OFFLINE.md)).
+
 ## Trade-offs
 
 - **Queued runs wait.** The Agent is still a serial executor. While a first

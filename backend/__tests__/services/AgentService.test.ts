@@ -64,7 +64,7 @@ describe('AgentService', () => {
 			recordCommandEvent: jest.fn(),
 			completeCommand: jest.fn(),
 			getCommandStatus: jest.fn(),
-			hasLiveCommand: jest.fn().mockResolvedValue(false),
+			getCommandContacts: jest.fn().mockResolvedValue([]),
 			revokeAgentByDeviceId: jest.fn(),
 			getAgentByDeviceId: jest.fn().mockResolvedValue(agent),
 			revokeEnrollment: jest.fn(),
@@ -486,17 +486,34 @@ describe('AgentService', () => {
 		now = new Date('2026-01-01T00:02:00.000Z');
 		const result = await service.getPublicAgent(agent.deviceId);
 		expect(result?.status).toBe('offline');
-		expect(store.hasLiveCommand).toHaveBeenCalledWith(agent.agentId, now);
+		expect(store.getCommandContacts).toHaveBeenCalledWith(agent.agentId, agent.lastSeen);
 	});
 
 	it('shows an Agent busy with a leased command as online without moving last seen', async () => {
 		now = new Date('2026-01-01T00:02:00.000Z');
-		store.hasLiveCommand.mockResolvedValue(true);
+		store.getCommandContacts.mockResolvedValue([
+			{ state: 'running', leaseExpiresAt: now.getTime() + 60_000, completedAt: null },
+		]);
 		const result = await service.getPublicAgent(agent.deviceId);
 		expect(result?.status).toBe('online');
 		expect(result?.lastSeen).toEqual(agent.lastSeen);
 		store.getAgentByDeviceId.mockResolvedValueOnce({ ...agent, revokedAt: now } as any);
 		expect((await service.getPublicAgent(agent.deviceId))?.status).toBe('revoked');
+		now = new Date(now.getTime() + 60_001);
+		expect((await service.getPublicAgent(agent.deviceId))?.status).toBe('offline');
+	});
+
+	it('keeps an Agent online after a long backup until its next heartbeat is overdue', async () => {
+		const completedAt = agent.lastSeen.getTime() + 36 * 60_000;
+		store.getCommandContacts.mockResolvedValue([
+			{ state: 'completed', leaseExpiresAt: completedAt + 540_000, completedAt },
+		]);
+		now = new Date(completedAt + 15_000);
+		const result = await service.getPublicAgent(agent.deviceId);
+		expect(result?.status).toBe('online');
+		expect(result?.lastSeen).toEqual(agent.lastSeen);
+		now = new Date(completedAt + 90_001);
+		expect((await service.getPublicAgent(agent.deviceId))?.status).toBe('offline');
 	});
 
 	it('persists explicit exclusion capability and rejects unknown policy versions', async () => {

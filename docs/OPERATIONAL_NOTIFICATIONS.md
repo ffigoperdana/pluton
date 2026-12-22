@@ -32,8 +32,8 @@ the Agent subscribe to it.
 | Replica source | SQLite triggers on `managed_replication_jobs` feed `notification_sources` (kind `replication`), like backups and recovery tests | Durable and independent of callbacks; survives restarts |
 | Repeats | One message per job and outcome (`failed`, `uncertain`); a retry that fails again is not sent again | The operator already acts on that copy in the UI |
 | Existing failures | The migration records existing failed and uncertain jobs as observed | Upgrading never floods inboxes with history |
-| Agent liveness | The UI rule: a heartbeat within `AGENT_OFFLINE_TIMEOUT_SECONDS`, or a live command lease (a busy Agent sends no heartbeat) | One definition of offline |
-| Grace period | 10 minutes after the offline threshold | Agent upgrades and short restarts stay quiet |
+| Agent liveness | The UI rule (`agentOnlineUntil`): a heartbeat, or a command outcome the Agent reported, within `AGENT_OFFLINE_TIMEOUT_SECONDS`; or an unexpired command lease, also while it stops a cancelled command (a busy Agent sends no heartbeat) | One definition of offline. Without the reported outcome, every backup longer than the grace period ended in an offline and an online message within the same minute |
+| Grace period | 10 minutes after the latest of that evidence ends, never counted from a heartbeat before a long command | Agent upgrades and short restarts stay quiet, also during or right after a backup. An Agent that dies during a backup is reported 10 minutes after its lease ends |
 | Server downtime | The grace period starts no earlier than when this server started watching | Heartbeats missed while Pluton was down are not an Agent outage |
 | First observation | An Agent already offline when first observed is a baseline without an alert; its return is still reported | Upgrading never alerts about old outages |
 | State | `notification_agent_states` (offline since, notified); revoked or deleted Agents are pruned | Exactly one offline and one online message per outage |
@@ -63,6 +63,7 @@ Email subjects: `Replica Copy Needs Attention — <plan>`, `Agent Offline — <a
 
 | Area | Coverage |
 | --- | --- |
-| Store | `backend/__tests__/stores/NotificationOperationalEvents.test.ts`: failed and uncertain copies, one message per outcome, subscription filter, unsafe categories, grace period, busy Agent, short restart, server downtime, baseline of an existing outage, channel selection, revoked Agents, migration without replay, triggers on the real schema |
+| Store | `backend/__tests__/stores/NotificationOperationalEvents.test.ts`: failed and uncertain copies, one message per outcome, subscription filter, unsafe categories, grace period, busy Agent, the end of a long backup (completed, failed, cancelled, lease ran out, Agent gone afterwards), short restart, server downtime, baseline of an existing outage, channel selection, revoked Agents, migration without replay, triggers on the real schema |
+| Liveness rule | `backend/__tests__/utils/agentLiveness.test.ts`: which command states count as contact, and until when |
 | Existing | All notification store, manager, route, lifecycle and policy tests, with the fixture extended by the tables the new queries read |
 | UI | `frontend/__tests__/notificationDelivery.test.ts`: event choices |

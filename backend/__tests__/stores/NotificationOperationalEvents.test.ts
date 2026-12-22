@@ -183,6 +183,105 @@ describe('operational notifications', () => {
 			expect(fixture.store.deliveries()).toHaveLength(0);
 		});
 
+		describe('after a command that outlasts the grace period', () => {
+			const seconds = (ms: number) => Math.floor(ms / 1000);
+			const command = (state: string, leaseMs: number, completedMs: number | null = null) =>
+				fixture.sqlite
+					.prepare(
+						"INSERT OR REPLACE INTO agent_commands(id,agent_id,state,lease_expires_at,completed_at) VALUES ('c-1','agent-01',?,?,?)"
+					)
+					.run(state, seconds(leaseMs), completedMs === null ? null : seconds(completedMs));
+			/** A 36 minute backup: one heartbeat before it, then only lease renewals. */
+			function backup() {
+				subscribe();
+				agent(fixture.now());
+				reconcileAgents();
+				for (let minute = 0; minute < 36; minute++) {
+					command('running', fixture.now() + 10 * MINUTE);
+					fixture.advance(MINUTE);
+					expect(reconcileAgents()).toBe(0);
+				}
+			}
+
+			it.each(['completed', 'failed'])(
+				'sends nothing between a %s backup and the next heartbeat',
+				state => {
+					backup();
+					command(state, fixture.now() + 9 * MINUTE, fixture.now());
+					// The Agent polls every 15 s; the notification worker looks every 5 s.
+					for (let tick = 0; tick < 3; tick++) {
+						expect(reconcileAgents()).toBe(0);
+						fixture.advance(5000);
+					}
+					heartbeat();
+					expect(reconcileAgents()).toBe(0);
+					expect(fixture.store.deliveries()).toHaveLength(0);
+				}
+			);
+
+			it('sends nothing while the Agent stops a cancelled backup', () => {
+				backup();
+				command('cancelled', fixture.now() + 9 * MINUTE, fixture.now());
+				for (let tick = 0; tick < 8; tick++) {
+					fixture.advance(MINUTE);
+					expect(reconcileAgents()).toBe(0);
+				}
+				heartbeat();
+				expect(reconcileAgents()).toBe(0);
+				expect(fixture.store.deliveries()).toHaveLength(0);
+			});
+
+			it('still alerts when the Agent disappears after its backup, dated from the backup end', () => {
+				backup();
+				const completedAt = fixture.now();
+				command('completed', completedAt + 9 * MINUTE, completedAt);
+				fixture.advance(11 * MINUTE);
+				expect(reconcileAgents()).toBe(0);
+				fixture.advance(MINUTE);
+				expect(reconcileAgents()).toBe(1);
+				const [delivery] = fixture.store.deliveries();
+				expect(delivery.eventType).toBe('agent.offline');
+				expect(fixture.store.payload(delivery.eventId).agent?.offline_since).toBe(
+					new Date(seconds(completedAt) * 1000 + watch.timeoutMs).toISOString()
+				);
+			});
+
+			it('gives an Agent whose lease ran out the whole grace period, then alerts once', () => {
+				backup();
+				const leaseEnd = fixture.now() + 9 * MINUTE;
+				command('running', leaseEnd);
+				fixture.advance(10 * MINUTE);
+				expect(reconcileAgents()).toBe(0);
+				fixture.advance(8 * MINUTE);
+				expect(reconcileAgents()).toBe(0);
+				fixture.advance(2 * MINUTE);
+				expect(reconcileAgents()).toBe(1);
+				expect(reconcileAgents()).toBe(0);
+				const [delivery] = fixture.store.deliveries();
+				expect(fixture.store.payload(delivery.eventId).agent?.offline_since).toBe(
+					new Date(seconds(leaseEnd) * 1000).toISOString()
+				);
+			});
+
+			it('does not count what the server wrote, or a command of another Agent', () => {
+				subscribe();
+				agent(fixture.now());
+				reconcileAgents();
+				fixture.advance(12 * MINUTE);
+				const insert = fixture.sqlite.prepare(
+					'INSERT INTO agent_commands(id,agent_id,state,lease_expires_at,completed_at) VALUES (?,?,?,?,?)'
+				);
+				const now = seconds(fixture.now());
+				insert.run('c-queued', 'agent-01', 'queued', null, null);
+				insert.run('c-cancelled', 'agent-01', 'cancelled', null, now);
+				insert.run('c-expired', 'agent-01', 'expired', now + 60, now);
+				insert.run('c-other', 'agent-02', 'running', now + 600, null);
+				reconcileAgents();
+				expect(reconcileAgents()).toBe(1);
+				expect(fixture.store.deliveries()[0].eventType).toBe('agent.offline');
+			});
+		});
+
 		it('never alerts for a short restart, an outage that predates watching, or server downtime', () => {
 			subscribe();
 			// A restart shorter than the grace period.

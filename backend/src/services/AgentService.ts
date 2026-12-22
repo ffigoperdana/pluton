@@ -17,6 +17,7 @@ import {
 } from '../types/agents';
 import { AppError, NotFoundError } from '../utils/AppError';
 import { generateUID } from '../utils/helpers';
+import { agentOnlineUntil } from '../utils/agentLiveness';
 import { signAgentCommand, signAgentRequest, verifyAgentSignature } from '../utils/agentProtocol';
 import { configService } from './ConfigService';
 import { serverLogger } from '../utils/logger';
@@ -903,17 +904,32 @@ export class AgentService {
 	async getPublicAgent(deviceId: string): Promise<AgentPublic | null> {
 		const identity = await this.agentStore.getAgentByDeviceId(deviceId);
 		if (!identity) return null;
-		// An Agent executing a command sends no heartbeat but renews its lease.
-		const busy =
+		// An Agent sends no heartbeat while it executes a command; the command shows it is there.
+		const shownByCommand =
 			!identity.revokedAt &&
 			!this.heartbeatFresh(identity) &&
-			(await this.agentStore.hasLiveCommand(identity.agentId, this.now()));
-		return this.toPublic(identity, busy);
+			(await this.commandShowsOnline(identity));
+		return this.toPublic(identity, shownByCommand);
+	}
+
+	private offlineTimeoutMs(): number {
+		return (configService.config.AGENT_OFFLINE_TIMEOUT_SECONDS || 90) * 1000;
 	}
 
 	private heartbeatFresh(identity: AgentIdentity): boolean {
-		const timeout = (configService.config.AGENT_OFFLINE_TIMEOUT_SECONDS || 90) * 1000;
-		return !!identity.lastSeen && this.now().getTime() - identity.lastSeen.getTime() <= timeout;
+		return (
+			!!identity.lastSeen &&
+			this.now().getTime() - identity.lastSeen.getTime() <= this.offlineTimeoutMs()
+		);
+	}
+
+	private async commandShowsOnline(identity: AgentIdentity): Promise<boolean> {
+		const until = agentOnlineUntil(
+			identity.lastSeen?.getTime() ?? null,
+			await this.agentStore.getCommandContacts(identity.agentId, identity.lastSeen),
+			this.offlineTimeoutMs()
+		);
+		return until !== null && this.now().getTime() <= until;
 	}
 
 	private parseInventory(input: unknown): AgentInventory {
@@ -922,10 +938,10 @@ export class AgentService {
 		return parsed.data;
 	}
 
-	private toPublic(identity: AgentIdentity, busy = false): AgentPublic {
+	private toPublic(identity: AgentIdentity, shownByCommand = false): AgentPublic {
 		const status = identity.revokedAt
 			? 'revoked'
-			: busy || this.heartbeatFresh(identity)
+			: shownByCommand || this.heartbeatFresh(identity)
 				? 'online'
 				: 'offline';
 		return {
