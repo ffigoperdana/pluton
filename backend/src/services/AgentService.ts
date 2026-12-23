@@ -289,12 +289,11 @@ export type AgentPublic = {
 };
 
 /**
- * Lifetime of a one-time enrollment token. The installer asks for the token only
- * after its download and build, which can take longer than 15 minutes on a slow
- * host, and the host administrator is often not the person who creates the
- * token. The token stays single-use, hashed at rest and revocable.
+ * Lifetime of a one-time enrollment token: one day. The host administrator is
+ * often not the person who creates the token and may only install the Agent
+ * hours later. The token stays single-use, hashed at rest and revocable.
  */
-export const AGENT_ENROLLMENT_TOKEN_TTL_MS = 60 * 60 * 1000;
+export const AGENT_ENROLLMENT_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Service for the deliberately small, outbound-only Phase 4 agent control

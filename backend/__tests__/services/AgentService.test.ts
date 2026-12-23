@@ -121,10 +121,11 @@ describe('AgentService', () => {
 		);
 	});
 
-	it('gives a one-time enrollment token one hour, enough for a slow installer build', async () => {
-		await service.createEnrollment({ name: 'app-01' });
+	it('gives a one-time enrollment token one day, so another administrator can install later', async () => {
+		const result = await service.createEnrollment({ name: 'app-01' });
 		const { expiresAt } = store.createEnrollment.mock.calls[0][0] as { expiresAt: Date };
-		expect(expiresAt.getTime() - now.getTime()).toBe(60 * 60 * 1000);
+		expect(expiresAt.getTime() - now.getTime()).toBe(24 * 60 * 60 * 1000);
+		expect(result.expiresAt).toEqual(expiresAt);
 	});
 
 	it('fails closed before creating a token when fresh-install distribution is unavailable, without touching existing Agents', async () => {
